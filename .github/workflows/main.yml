@@ -1,38 +1,63 @@
-<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.galaxystandby.app">
 
-    <!-- 네트워크 권한: Google Tasks API 동기화용 -->
-    <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+name: Build Galaxy StandBy APK
 
-    <!-- 기기에 동기화된 Google 캘린더 일정을 읽기 위한 권한 -->
-    <uses-permission android:name="android.permission.READ_CALENDAR" />
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
 
-    <!-- 화면 유지 -->
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
+permissions:
+  contents: read
 
-    <application
-        android:allowBackup="true"
-        android:label="Galaxy StandBy"
-        android:supportsRtl="true"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+jobs:
+  build:
+    runs-on: ubuntu-latest
 
-        <activity
-            android:name=".MainActivity"
-            android:exported="true"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
-            android:launchMode="singleTask"
-            android:screenOrientation="fullSensor"
-            android:showWhenLocked="true"
-            android:turnScreenOn="true">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-                <category android:name="android.intent.category.DESK_DOCK" />
-            </intent-filter>
-        </activity>
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
 
-    </application>
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
 
-</manifest>
+      - name: Restore Fixed Signing Keystore
+        shell: bash
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SIGNING_KEYSTORE_BASE64" ]; then
+            echo "SIGNING_KEYSTORE_BASE64 secret is missing."
+            exit 1
+          fi
+          printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 --decode > app/personal-standby.jks
+          STORE_PASS="${KEYSTORE_PASSWORD:-android}"
+          ALIAS_NAME="${KEY_ALIAS:-standbykey}"
+          KEY_PASS="${KEY_PASSWORD:-android}"
+          printf 'storeFile=personal-standby.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' "$STORE_PASS" "$ALIAS_NAME" "$KEY_PASS" > keystore.properties
+          keytool -list -keystore app/personal-standby.jks -alias "$ALIAS_NAME" -storepass "$STORE_PASS" > /dev/null
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GalaxyStandBy-S25-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Remove Temporary Signing Files
+        if: always()
+        run: rm -f app/personal-standby.jks keystore.properties
