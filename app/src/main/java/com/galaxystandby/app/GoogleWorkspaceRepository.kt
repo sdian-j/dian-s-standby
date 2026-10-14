@@ -196,7 +196,7 @@ class GoogleWorkspaceRepository(private val context: Context) {
      */
     suspend fun fetchGoogleTasks(account: Account): Result<List<GoogleTaskItem>> = withContext(Dispatchers.IO) {
         try {
-            val endpoint = "https://tasks.googleapis.com/tasks/v1/lists/@default/tasks?showCompleted=true&maxResults=30"
+            val endpoint = "https://tasks.googleapis.com/tasks/v1/lists/@default/tasks?showCompleted=false&showHidden=false&maxResults=30"
             val conn = executeWithFreshToken(account) { token ->
                 (URL(endpoint).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
@@ -220,6 +220,7 @@ class GoogleWorkspaceRepository(private val context: Context) {
                         val title = obj.optString("title", "").trim()
                         if (title.isEmpty()) continue
                         val status = obj.optString("status", "needsAction")
+                        if (status == "completed") continue
                         tasks.add(
                             GoogleTaskItem(
                                 id = obj.getString("id"),

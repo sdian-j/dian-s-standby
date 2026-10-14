@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
@@ -46,9 +47,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -187,6 +188,8 @@ fun StandByRootScreen(
     onUpdateSettings: (StandBySettings) -> Unit
 ) {
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val isPortrait = configuration.orientation == Configuration.ORIENTATION_PORTRAIT
     val scope = rememberCoroutineScope()
 
     val gso = remember {
@@ -232,7 +235,7 @@ fun StandByRootScreen(
         mutableStateOf<Account?>(GoogleSignIn.getLastSignedInAccount(context)?.account)
     }
 
-    // 동기화된 데이터 상태 및 오류 메시지 상태
+    // 동기화된 데이터 상태 (완료된 할 일은 항상 제외)
     var calendarEvents by remember { mutableStateOf<List<CalendarEventItem>>(emptyList()) }
     var googleTasks by remember { mutableStateOf<List<GoogleTaskItem>>(emptyList()) }
     var tasksError by remember { mutableStateOf<String?>(null) }
@@ -251,8 +254,9 @@ fun StandByRootScreen(
             }
             googleAccount?.let { account ->
                 val result = repository.fetchGoogleTasks(account)
-                result.onSuccess {
-                    googleTasks = it
+                result.onSuccess { fetched ->
+                    // 미완료 할 일만 화면에 유지
+                    googleTasks = fetched.filter { !it.isCompleted }
                     tasksError = null
                     pendingConsentIntent = null
                 }.onFailure { err ->
@@ -276,7 +280,7 @@ fun StandByRootScreen(
         if (granted) refreshAllData()
     }
 
-    // Google OAuth 권한 추가 승인 런처 (UserRecoverableAuthException 대응)
+    // Google OAuth 권한 추가 승인 런처
     val consentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { _ ->
@@ -284,7 +288,7 @@ fun StandByRootScreen(
         refreshAllData()
     }
 
-    // Google 로그인 런처 (Google Tasks 스코프 포함)
+    // Google 로그인 런처
     val googleSignInLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { activityResult ->
@@ -300,12 +304,11 @@ fun StandByRootScreen(
                 googleAccount = fallbackAccount
                 refreshAllData()
             } else {
-                tasksError = "Google 로그인 실패 (코드 ${e.statusCode}): Google Cloud OAuth SHA-1 지문 및 패키지명을 확인해 주세요."
+                tasksError = "Google 로그인 실패 (코드 ${e.statusCode}): Google Cloud OAuth 설정을 확인해 주세요."
             }
         }
     }
 
-    // 앱 시작 시 기존 로그인 세션 자동 갱신(silentSignIn) 시도
     LaunchedEffect(Unit) {
         googleSignInClient.silentSignIn().addOnSuccessListener { account ->
             if (account.account != null) {
@@ -314,7 +317,6 @@ fun StandByRootScreen(
         }
     }
 
-    // 최초 진입 및 5분마다 자동 백그라운드 리프레시
     LaunchedEffect(hasCalendarPermission, googleAccount) {
         if (!hasCalendarPermission) {
             calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
@@ -325,156 +327,195 @@ fun StandByRootScreen(
         }
     }
 
-    // 좌측 패널 세로 페이저 (0: 메인 시계, 1: 배터리/충전/다음 알람 상세, 2: 이번 달 미니 달력)
     val leftPagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
-    // 우측 패널 세로 페이저 (0: 오늘·내일 구글 캘린더 일정, 1: Google Tasks 할 일, 2: 일정+할 일 통합 보드)
     val rightPagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
+
+    // 시계/상태 영역 컴포저블
+    val clockAndStatusPane: @Composable (Modifier) -> Unit = { paneModifier ->
+        Box(
+            modifier = paneModifier.combinedClickable(
+                onClick = {},
+                onLongClick = { showSettingsModal = true }
+            )
+        ) {
+            VerticalPager(
+                state = leftPagerState,
+                modifier = Modifier.fillMaxSize()
+            ) { page ->
+                when (page) {
+                    0 -> LeftClockMainPage(
+                        currentTimeMillis = currentTimeMillis,
+                        settings = settings,
+                        isPortrait = isPortrait,
+                        onOpenSettings = { showSettingsModal = true }
+                    )
+                    1 -> LeftBatteryAndAlarmPage(
+                        currentTimeMillis = currentTimeMillis,
+                        settings = settings,
+                        isPortrait = isPortrait
+                    )
+                    2 -> LeftMiniMonthCalendarPage(
+                        currentTimeMillis = currentTimeMillis,
+                        events = calendarEvents,
+                        settings = settings
+                    )
+                }
+            }
+
+            VerticalPageIndicator(
+                pageCount = 3,
+                currentPage = leftPagerState.currentPage,
+                activeColor = settings.activePrimaryColor,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 4.dp)
+            )
+        }
+    }
+
+    // 캘린더/할 일 영역 컴포저블
+    val googleWorkspacePane: @Composable (Modifier) -> Unit = { paneModifier ->
+        Box(modifier = paneModifier) {
+            VerticalPager(
+                state = rightPagerState,
+                modifier = Modifier.fillMaxSize()
+            ) { page ->
+                when (page) {
+                    0 -> RightGoogleCalendarPage(
+                        events = calendarEvents,
+                        hasPermission = hasCalendarPermission,
+                        settings = settings,
+                        isSyncing = isSyncing,
+                        reserveTopEndSpace = !isPortrait,
+                        onRequestPermission = {
+                            calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
+                        },
+                        onRefresh = { refreshAllData() }
+                    )
+                    1 -> RightGoogleTasksPage(
+                        tasks = googleTasks,
+                        googleAccount = googleAccount,
+                        errorMessage = tasksError,
+                        settings = settings,
+                        reserveTopEndSpace = !isPortrait,
+                        onConnectGoogleTasks = {
+                            googleSignInLauncher.launch(googleSignInClient.signInIntent)
+                        },
+                        onErrorBannerClick = {
+                            val consent = pendingConsentIntent
+                            if (consent != null) {
+                                consentLauncher.launch(consent)
+                            } else {
+                                tasksError = null
+                                refreshAllData()
+                            }
+                        },
+                        onToggleTask = { task ->
+                            val acct = googleAccount ?: return@RightGoogleTasksPage
+                            val previousTasks = googleTasks
+                            scope.launch {
+                                // 1. 완료 체크 시 화면 목록에서 즉시 숨김 처리
+                                googleTasks = previousTasks.filter { it.id != task.id }
+                                tasksError = null
+
+                                // 2. Google Tasks API 완료 처리 호출
+                                val result = repository.toggleGoogleTaskStatus(acct, task)
+                                result.onSuccess {
+                                    refreshAllData()
+                                }.onFailure { err ->
+                                    // 3. 실패 시 원래 목록으로 즉시 복구하고 오류 배너 표시
+                                    googleTasks = previousTasks
+                                    if (err is UserRecoverableAuthException && err.intent != null) {
+                                        pendingConsentIntent = err.intent
+                                        tasksError = "권한 승인이 필요합니다. 이 알림을 터치해 Google Tasks 권한을 허용해 주세요."
+                                    } else {
+                                        tasksError = "할 일 완료 처리 실패(원래 상태로 복구됨): ${err.localizedMessage ?: "네트워크 오류"}"
+                                    }
+                                }
+                            }
+                        },
+                        onRefresh = { refreshAllData() }
+                    )
+                    2 -> RightCombinedSummaryPage(
+                        events = calendarEvents,
+                        tasks = googleTasks,
+                        settings = settings,
+                        reserveTopEndSpace = !isPortrait
+                    )
+                }
+            }
+
+            VerticalPageIndicator(
+                pageCount = 3,
+                currentPage = rightPagerState.currentPage,
+                activeColor = settings.activePrimaryColor,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 2.dp)
+            )
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
             .alpha(settings.nightDimLevel)
-            .padding(horizontal = 28.dp, vertical = 18.dp)
+            .padding(
+                horizontal = if (isPortrait) 22.dp else 28.dp,
+                vertical = if (isPortrait) 24.dp else 18.dp
+            )
             .offset { burnInOffset }
     ) {
-        // 메인 가로 2분할 레이아웃 (좌우 각각 세로 스와이프 및 내부 세로 스크롤 지원)
-        Row(
-            modifier = Modifier.fillMaxSize(),
-            horizontalArrangement = Arrangement.spacedBy(28.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // ================= [좌측 영역: 시계 & 시스템 상태 (세로 3페이지)] =================
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .combinedClickable(
-                        onClick = {},
-                        onLongClick = { showSettingsModal = true }
-                    )
+        if (isPortrait) {
+            // ================= [세로 모드: 상·하 2분할 레이아웃] =================
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
-                VerticalPager(
-                    state = leftPagerState,
-                    modifier = Modifier.fillMaxSize()
-                ) { page ->
-                    when (page) {
-                        0 -> LeftClockMainPage(
-                            currentTimeMillis = currentTimeMillis,
-                            settings = settings,
-                            onOpenSettings = { showSettingsModal = true }
-                        )
-                        1 -> LeftBatteryAndAlarmPage(
-                            currentTimeMillis = currentTimeMillis,
-                            settings = settings
-                        )
-                        2 -> LeftMiniMonthCalendarPage(
-                            currentTimeMillis = currentTimeMillis,
-                            events = calendarEvents,
-                            settings = settings
-                        )
-                    }
-                }
+                clockAndStatusPane(
+                    Modifier
+                        .weight(0.42f)
+                        .fillMaxWidth()
+                )
 
-                VerticalPageIndicator(
-                    pageCount = 3,
-                    currentPage = leftPagerState.currentPage,
-                    activeColor = settings.activePrimaryColor,
+                Box(
                     modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(end = 4.dp)
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(Color.White.copy(alpha = 0.12f))
+                )
+
+                googleWorkspacePane(
+                    Modifier
+                        .weight(0.58f)
+                        .fillMaxWidth()
                 )
             }
-
-            // 중앙 미세 구분선
-            Box(
-                modifier = Modifier
-                    .width(1.dp)
-                    .fillMaxHeight(0.82f)
-                    .background(Color.White.copy(alpha = 0.12f))
-            )
-
-            // ================= [우측 영역: 구글 캘린더 & 할 일 (세로 3페이지)] =================
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
+        } else {
+            // ================= [가로 모드: 좌·우 2분할 레이아웃] =================
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.spacedBy(28.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                VerticalPager(
-                    state = rightPagerState,
-                    modifier = Modifier.fillMaxSize()
-                ) { page ->
-                    when (page) {
-                        0 -> RightGoogleCalendarPage(
-                            events = calendarEvents,
-                            hasPermission = hasCalendarPermission,
-                            settings = settings,
-                            isSyncing = isSyncing,
-                            onRequestPermission = {
-                                calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
-                            },
-                            onRefresh = { refreshAllData() }
-                        )
-                        1 -> RightGoogleTasksPage(
-                            tasks = googleTasks,
-                            googleAccount = googleAccount,
-                            errorMessage = tasksError,
-                            settings = settings,
-                            onConnectGoogleTasks = {
-                                googleSignInLauncher.launch(googleSignInClient.signInIntent)
-                            },
-                            onErrorBannerClick = {
-                                val consent = pendingConsentIntent
-                                if (consent != null) {
-                                    consentLauncher.launch(consent)
-                                } else {
-                                    tasksError = null
-                                    refreshAllData()
-                                }
-                            },
-                            onToggleTask = { task ->
-                                val acct = googleAccount ?: return@RightGoogleTasksPage
-                                val previousTasks = googleTasks
-                                scope.launch {
-                                    // 1. UI 즉시 반영 (Optimistic Update)
-                                    googleTasks = previousTasks.map {
-                                        if (it.id == task.id) it.copy(isCompleted = !it.isCompleted) else it
-                                    }
-                                    tasksError = null
+                clockAndStatusPane(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                )
 
-                                    // 2. Google Tasks API PATCH (POST + X-HTTP-Method-Override: PATCH) 호출
-                                    val result = repository.toggleGoogleTaskStatus(acct, task)
-                                    result.onSuccess {
-                                        refreshAllData()
-                                    }.onFailure { err ->
-                                        // 3. 실패 시 체크 상태를 원래대로 즉시 복구하고 사용자에게 오류 표시
-                                        googleTasks = previousTasks
-                                        if (err is UserRecoverableAuthException && err.intent != null) {
-                                            pendingConsentIntent = err.intent
-                                            tasksError = "권한 승인이 필요합니다. 이 알림을 터치해 Google Tasks 권한을 허용해 주세요."
-                                        } else {
-                                            tasksError = "할 일 상태 변경 실패(원래 상태로 복구됨): ${err.localizedMessage ?: "네트워크 오류"}"
-                                        }
-                                    }
-                                }
-                            },
-                            onRefresh = { refreshAllData() }
-                        )
-                        2 -> RightCombinedSummaryPage(
-                            events = calendarEvents,
-                            tasks = googleTasks,
-                            settings = settings
-                        )
-                    }
-                }
-
-                VerticalPageIndicator(
-                    pageCount = 3,
-                    currentPage = rightPagerState.currentPage,
-                    activeColor = settings.activePrimaryColor,
+                Box(
                     modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(end = 2.dp)
+                        .width(1.dp)
+                        .fillMaxHeight(0.82f)
+                        .background(Color.White.copy(alpha = 0.12f))
+                )
+
+                googleWorkspacePane(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                 )
             }
         }
@@ -482,7 +523,8 @@ fun StandByRootScreen(
         // 우측 상단 미니 설정 & 동기화 아이콘
         Row(
             modifier = Modifier.align(Alignment.TopEnd),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(
                 onClick = { refreshAllData() },
@@ -491,7 +533,7 @@ fun StandByRootScreen(
                 Icon(
                     imageVector = Icons.Default.Refresh,
                     contentDescription = "동기화 새로고침",
-                    tint = Color.White.copy(alpha = 0.35f),
+                    tint = Color.White.copy(alpha = 0.4f),
                     modifier = Modifier.size(18.dp)
                 )
             }
@@ -502,7 +544,7 @@ fun StandByRootScreen(
                 Icon(
                     imageVector = Icons.Default.Settings,
                     contentDescription = "폰트 및 색상 설정",
-                    tint = Color.White.copy(alpha = 0.35f),
+                    tint = Color.White.copy(alpha = 0.4f),
                     modifier = Modifier.size(18.dp)
                 )
             }
@@ -515,6 +557,7 @@ fun StandByRootScreen(
         ) {
             CustomizationDialog(
                 settings = settings,
+                isPortrait = isPortrait,
                 onUpdateSettings = onUpdateSettings,
                 onDismiss = { showSettingsModal = false }
             )
@@ -526,6 +569,7 @@ fun StandByRootScreen(
 fun LeftClockMainPage(
     currentTimeMillis: Long,
     settings: StandBySettings,
+    isPortrait: Boolean,
     onOpenSettings: () -> Unit
 ) {
     val timePattern = if (settings.use24HourFormat) "HH:mm" else "hh:mm"
@@ -542,12 +586,15 @@ fun LeftClockMainPage(
         SimpleDateFormat("M월 d일 EEEE", Locale.KOREA).format(Date(currentTimeMillis))
     }
 
+    val baseClockSp = if (isPortrait) 84f else 92f
+    val baseSecSp = if (isPortrait) 28f else 30f
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(end = 16.dp),
         verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.Start
+        horizontalAlignment = if (isPortrait) Alignment.CenterHorizontally else Alignment.Start
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -557,8 +604,9 @@ fun LeftClockMainPage(
                 text = dateText,
                 color = settings.activeSecondaryColor,
                 fontFamily = settings.fontStyle.fontFamily,
-                fontSize = (22f * settings.clockFontSizeScale).sp,
-                fontWeight = FontWeight.SemiBold
+                fontSize = (20f * settings.clockFontSizeScale).sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
             )
             if (!settings.use24HourFormat) {
                 Surface(
@@ -586,18 +634,22 @@ fun LeftClockMainPage(
                 text = timeText,
                 color = settings.activePrimaryColor,
                 fontFamily = settings.fontStyle.fontFamily,
-                fontSize = (104f * settings.clockFontSizeScale).sp,
+                fontSize = (baseClockSp * settings.clockFontSizeScale).sp,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = (-2).sp
+                letterSpacing = (-2).sp,
+                maxLines = 1,
+                softWrap = false
             )
             if (settings.showSeconds) {
                 Text(
                     text = secondsText,
                     color = settings.activeSecondaryColor.copy(alpha = 0.75f),
                     fontFamily = settings.fontStyle.fontFamily,
-                    fontSize = (34f * settings.clockFontSizeScale).sp,
+                    fontSize = (baseSecSp * settings.clockFontSizeScale).sp,
                     fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(bottom = 16.dp, start = 4.dp)
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(bottom = 14.dp, start = 4.dp)
                 )
             }
         }
@@ -609,6 +661,8 @@ fun LeftClockMainPage(
             color = Color.White.copy(alpha = 0.28f),
             fontFamily = settings.fontStyle.fontFamily,
             fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.clickable { onOpenSettings() }
         )
     }
@@ -617,7 +671,8 @@ fun LeftClockMainPage(
 @Composable
 fun LeftBatteryAndAlarmPage(
     currentTimeMillis: Long,
-    settings: StandBySettings
+    settings: StandBySettings,
+    isPortrait: Boolean
 ) {
     val context = LocalContext.current
     val batteryStatus = remember(currentTimeMillis / 10_000L) {
@@ -650,7 +705,8 @@ fun LeftBatteryAndAlarmPage(
         modifier = Modifier
             .fillMaxSize()
             .padding(end = 16.dp),
-        verticalArrangement = Arrangement.Center
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = if (isPortrait) Alignment.CenterHorizontally else Alignment.Start
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(
@@ -664,7 +720,7 @@ fun LeftBatteryAndAlarmPage(
                 text = "${batteryStatus.first}%",
                 color = settings.activePrimaryColor,
                 fontFamily = settings.fontStyle.fontFamily,
-                fontSize = 68.sp,
+                fontSize = if (isPortrait) 56.sp else 68.sp,
                 fontWeight = FontWeight.Bold
             )
         }
@@ -673,30 +729,30 @@ fun LeftBatteryAndAlarmPage(
             text = "${batteryStatus.second} · 기기 온도 ${batteryStatus.third}°C",
             color = settings.activeSecondaryColor,
             fontFamily = settings.fontStyle.fontFamily,
-            fontSize = 18.sp,
+            fontSize = 17.sp,
             fontWeight = FontWeight.Medium
         )
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         Surface(
             color = Color.White.copy(alpha = 0.06f),
             shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth(0.9f)
+            modifier = Modifier.fillMaxWidth(if (isPortrait) 0.95f else 0.9f)
         ) {
-            Column(modifier = Modifier.padding(16.dp)) {
+            Column(modifier = Modifier.padding(14.dp)) {
                 Text(
                     text = "다음 알람",
                     color = Color.White.copy(alpha = 0.5f),
                     fontFamily = settings.fontStyle.fontFamily,
-                    fontSize = 13.sp
+                    fontSize = 12.sp
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = nextAlarmText,
                     color = Color.White,
                     fontFamily = settings.fontStyle.fontFamily,
-                    fontSize = 22.sp,
+                    fontSize = 20.sp,
                     fontWeight = FontWeight.SemiBold
                 )
             }
@@ -734,10 +790,10 @@ fun LeftMiniMonthCalendarPage(
             text = monthHeader,
             color = settings.activePrimaryColor,
             fontFamily = settings.fontStyle.fontFamily,
-            fontSize = 24.sp,
+            fontSize = 22.sp,
             fontWeight = FontWeight.Bold
         )
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
         val dayLabels = listOf("일", "월", "화", "수", "목", "금", "토")
         Row(modifier = Modifier.fillMaxWidth()) {
@@ -746,13 +802,13 @@ fun LeftMiniMonthCalendarPage(
                     text = label,
                     color = settings.activeSecondaryColor.copy(alpha = 0.7f),
                     fontFamily = settings.fontStyle.fontFamily,
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f)
                 )
             }
         }
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(4.dp))
 
         val totalCells = firstDayOffset + maxDays
         val rows = (totalCells + 6) / 7
@@ -760,7 +816,7 @@ fun LeftMiniMonthCalendarPage(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 3.dp)
+                    .padding(vertical = 2.dp)
             ) {
                 for (c in 0 until 7) {
                     val cellIndex = r * 7 + c
@@ -773,7 +829,7 @@ fun LeftMiniMonthCalendarPage(
                             val isToday = (dayNum == todayDay)
                             Box(
                                 modifier = Modifier
-                                    .size(28.dp)
+                                    .size(26.dp)
                                     .clip(CircleShape)
                                     .background(
                                         if (isToday) settings.activePrimaryColor else Color.Transparent
@@ -784,7 +840,7 @@ fun LeftMiniMonthCalendarPage(
                                     text = dayNum.toString(),
                                     color = if (isToday) Color.Black else Color.White.copy(alpha = 0.85f),
                                     fontFamily = settings.fontStyle.fontFamily,
-                                    fontSize = 13.sp,
+                                    fontSize = 12.sp,
                                     fontWeight = if (isToday) FontWeight.Bold else FontWeight.Normal
                                 )
                             }
@@ -802,6 +858,7 @@ fun RightGoogleCalendarPage(
     hasPermission: Boolean,
     settings: StandBySettings,
     isSyncing: Boolean,
+    reserveTopEndSpace: Boolean,
     onRequestPermission: () -> Unit,
     onRefresh: () -> Unit
 ) {
@@ -811,7 +868,9 @@ fun RightGoogleCalendarPage(
             .padding(end = 14.dp)
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(end = if (reserveTopEndSpace) 72.dp else 0.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -829,8 +888,10 @@ fun RightGoogleCalendarPage(
                     text = "Google 캘린더 (오늘·내일)",
                     color = settings.activePrimaryColor,
                     fontFamily = settings.fontStyle.fontFamily,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Text(
@@ -976,18 +1037,24 @@ fun RightGoogleTasksPage(
     googleAccount: Account?,
     errorMessage: String?,
     settings: StandBySettings,
+    reserveTopEndSpace: Boolean,
     onConnectGoogleTasks: () -> Unit,
     onErrorBannerClick: () -> Unit,
     onToggleTask: (GoogleTaskItem) -> Unit,
     onRefresh: () -> Unit
 ) {
+    // 완료된 할 일은 화면에 표시하지 않음
+    val pendingTasks = remember(tasks) { tasks.filter { !it.isCompleted } }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(end = 14.dp)
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(end = if (reserveTopEndSpace) 72.dp else 0.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -1005,12 +1072,12 @@ fun RightGoogleTasksPage(
                     text = "Google Tasks 할 일",
                     color = settings.activePrimaryColor,
                     fontFamily = settings.fontStyle.fontFamily,
-                    fontSize = 20.sp,
+                    fontSize = 19.sp,
                     fontWeight = FontWeight.Bold
                 )
             }
             Text(
-                text = "${tasks.count { !it.isCompleted }}개 남음",
+                text = "${pendingTasks.size}개 남음",
                 color = settings.activeSecondaryColor.copy(alpha = 0.7f),
                 fontFamily = settings.fontStyle.fontFamily,
                 fontSize = 13.sp
@@ -1019,7 +1086,6 @@ fun RightGoogleTasksPage(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // 할 일 목록이 있을 때도 API 실패/권한 오류 메시지를 상단 배너로 명확히 표시
         if (!errorMessage.isNullOrBlank()) {
             Surface(
                 color = Color(0xFFFF3B30).copy(alpha = 0.18f),
@@ -1069,21 +1135,21 @@ fun RightGoogleTasksPage(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "잠금 해제 상태에서 터치하여 Google 계정을 선택하면 기본 할 일 목록(최대 30개)을 불러오고 완료 처리할 수 있습니다.",
+                        text = "잠금 해제 상태에서 터치하여 Google 계정을 선택하면 미완료 할 일 목록을 불러오고 완료 처리할 수 있습니다.",
                         color = Color.White.copy(alpha = 0.72f),
                         fontFamily = settings.fontStyle.fontFamily,
                         fontSize = 13.sp
                     )
                 }
             }
-        } else if (tasks.isEmpty()) {
+        } else if (pendingTasks.isEmpty()) {
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.CenterStart
             ) {
                 Column {
                     Text(
-                        text = if (errorMessage != null) "할 일 목록을 불러오지 못했습니다" else "등록된 Google Tasks 할 일이 없습니다",
+                        text = if (errorMessage != null) "할 일 목록을 불러오지 못했습니다" else "남은 할 일이 없습니다 🎉",
                         color = Color.White.copy(alpha = 0.75f),
                         fontFamily = settings.fontStyle.fontFamily,
                         fontSize = 16.sp,
@@ -1091,7 +1157,7 @@ fun RightGoogleTasksPage(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "계정: ${googleAccount.name} (터치하여 다시 시도)",
+                        text = "계정: ${googleAccount.name} (터치하여 새로고침)",
                         color = settings.activeSecondaryColor.copy(alpha = 0.6f),
                         fontFamily = settings.fontStyle.fontFamily,
                         fontSize = 12.sp,
@@ -1105,9 +1171,9 @@ fun RightGoogleTasksPage(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(bottom = 16.dp)
             ) {
-                items(tasks, key = { it.id }) { task ->
+                items(pendingTasks, key = { it.id }) { task ->
                     Surface(
-                        color = Color.White.copy(alpha = if (task.isCompleted) 0.03f else 0.07f),
+                        color = Color.White.copy(alpha = 0.07f),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1120,20 +1186,19 @@ fun RightGoogleTasksPage(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                imageVector = if (task.isCompleted) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                imageVector = Icons.Default.RadioButtonUnchecked,
                                 contentDescription = null,
-                                tint = if (task.isCompleted) settings.activeSecondaryColor.copy(alpha = 0.45f) else settings.activePrimaryColor,
+                                tint = settings.activePrimaryColor,
                                 modifier = Modifier.size(20.dp)
                             )
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = task.title,
-                                    color = if (task.isCompleted) Color.White.copy(alpha = 0.4f) else Color.White,
+                                    color = Color.White,
                                     fontFamily = settings.fontStyle.fontFamily,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.Medium,
-                                    textDecoration = if (task.isCompleted) TextDecoration.LineThrough else TextDecoration.None,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -1160,9 +1225,10 @@ fun RightGoogleTasksPage(
 fun RightCombinedSummaryPage(
     events: List<CalendarEventItem>,
     tasks: List<GoogleTaskItem>,
-    settings: StandBySettings
+    settings: StandBySettings,
+    reserveTopEndSpace: Boolean
 ) {
-    val pendingTasks = tasks.filter { !it.isCompleted }
+    val pendingTasks = remember(tasks) { tasks.filter { !it.isCompleted } }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1172,8 +1238,9 @@ fun RightCombinedSummaryPage(
             text = "오늘·내일 브리핑 (일정 + 할 일)",
             color = settings.activePrimaryColor,
             fontFamily = settings.fontStyle.fontFamily,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold
+            fontSize = 19.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(end = if (reserveTopEndSpace) 72.dp else 0.dp)
         )
         Spacer(modifier = Modifier.height(10.dp))
 
@@ -1271,6 +1338,7 @@ fun VerticalPageIndicator(
 @Composable
 fun CustomizationDialog(
     settings: StandBySettings,
+    isPortrait: Boolean,
     onUpdateSettings: (StandBySettings) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1278,14 +1346,14 @@ fun CustomizationDialog(
         color = Color(0xFF141416),
         shape = RoundedCornerShape(22.dp),
         modifier = Modifier
-            .fillMaxWidth(0.86f)
+            .fillMaxWidth(if (isPortrait) 0.96f else 0.86f)
             .fillMaxHeight(0.90f)
             .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(22.dp))
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(22.dp)
+                .padding(20.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1293,9 +1361,9 @@ fun CustomizationDialog(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "스탠바이 폰트 · 색상 · 화면 커스터마이징",
+                    text = "스탠바이 폰트 · 색상 · 화면 설정",
                     color = Color.White,
-                    fontSize = 18.sp,
+                    fontSize = 17.sp,
                     fontWeight = FontWeight.Bold
                 )
                 IconButton(onClick = onDismiss) {
@@ -1314,7 +1382,7 @@ fun CustomizationDialog(
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         StandByColorPreset.entries.forEach { preset ->
                             val selected = (settings.customHue == null && settings.colorPreset == preset)
@@ -1326,7 +1394,7 @@ fun CustomizationDialog(
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(34.dp)
+                                        .size(32.dp)
                                         .clip(CircleShape)
                                         .background(preset.primaryColor)
                                         .border(
@@ -1371,7 +1439,7 @@ fun CustomizationDialog(
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         StandByFontStyle.entries.forEach { font ->
                             val selected = (settings.fontStyle == font)
@@ -1383,12 +1451,12 @@ fun CustomizationDialog(
                                     .clickable { onUpdateSettings(settings.copy(fontStyle = font)) }
                             ) {
                                 Text(
-                                    text = font.label,
+                                    text = font.label.substringBefore(" "),
                                     color = if (selected) settings.activePrimaryColor else Color.White,
                                     fontFamily = font.fontFamily,
-                                    fontSize = 13.sp,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp)
+                                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp)
                                 )
                             }
                         }
@@ -1396,11 +1464,8 @@ fun CustomizationDialog(
                 }
 
                 item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(20.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
                             Text(
                                 text = "시계 글자 크기 배율 (${(settings.clockFontSizeScale * 100).roundToInt()}%)",
                                 color = Color.White.copy(alpha = 0.8f),
@@ -1412,7 +1477,7 @@ fun CustomizationDialog(
                                 valueRange = 0.75f..1.25f
                             )
                         }
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
                             Text(
                                 text = "화면 텍스트 밝기 (${(settings.nightDimLevel * 100).roundToInt()}%)",
                                 color = Color.White.copy(alpha = 0.8f),
@@ -1428,31 +1493,37 @@ fun CustomizationDialog(
                 }
 
                 item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        FilterChip(
-                            selected = settings.showSeconds,
-                            onClick = { onUpdateSettings(settings.copy(showSeconds = !settings.showSeconds)) },
-                            label = { Text("초(:ss) 표시") }
-                        )
-                        FilterChip(
-                            selected = settings.use24HourFormat,
-                            onClick = { onUpdateSettings(settings.copy(use24HourFormat = !settings.use24HourFormat)) },
-                            label = { Text("24시간제 표시") }
-                        )
-                        FilterChip(
-                            selected = settings.autoCloseOnUnplug,
-                            onClick = { onUpdateSettings(settings.copy(autoCloseOnUnplug = !settings.autoCloseOnUnplug)) },
-                            label = { Text("충전 해제 시 자동 닫기") }
-                        )
-                        FilterChip(
-                            selected = settings.burnInProtection,
-                            onClick = { onUpdateSettings(settings.copy(burnInProtection = !settings.burnInProtection)) },
-                            label = { Text("OLED 번인 보호 이동") }
-                        )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            FilterChip(
+                                selected = settings.showSeconds,
+                                onClick = { onUpdateSettings(settings.copy(showSeconds = !settings.showSeconds)) },
+                                label = { Text("초(:ss) 표시") }
+                            )
+                            FilterChip(
+                                selected = settings.use24HourFormat,
+                                onClick = { onUpdateSettings(settings.copy(use24HourFormat = !settings.use24HourFormat)) },
+                                label = { Text("24시간제 표시") }
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            FilterChip(
+                                selected = settings.autoCloseOnUnplug,
+                                onClick = { onUpdateSettings(settings.copy(autoCloseOnUnplug = !settings.autoCloseOnUnplug)) },
+                                label = { Text("충전 해제 시 자동 닫기") }
+                            )
+                            FilterChip(
+                                selected = settings.burnInProtection,
+                                onClick = { onUpdateSettings(settings.copy(burnInProtection = !settings.burnInProtection)) },
+                                label = { Text("OLED 번인 보호 이동") }
+                            )
+                        }
                     }
                 }
             }
