@@ -1,37 +1,38 @@
-name: Build Galaxy StandBy APK
-on:
-  push:
-    branches: [ main, master ]
-  workflow_dispatch:
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          java-version: '17'
-          distribution: 'temurin'
-      - name: Prepare Keystore and Sign Config
-        env:
-          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: 'if [ ! -f "settings.gradle.kts" ] && [ -f "GalaxyStandBy/settings.gradle.kts" ]; then cd GalaxyStandBy; fi; if [ -n "$SIGNING_KEYSTORE_BASE64" ]; then echo "$SIGNING_KEYSTORE_BASE64" | base64 --decode > app/personal-standby.jks; echo "storeFile=personal-standby.jks" > keystore.properties; echo "storePassword=${KEYSTORE_PASSWORD:-android}" >> keystore.properties; echo "keyAlias=${KEY_ALIAS:-standbykey}" >> keystore.properties; echo "keyPassword=${KEY_PASSWORD:-android}" >> keystore.properties; else keytool -genkeypair -v -keystore app/personal-standby.jks -keyalg RSA -keysize 2048 -validity 10000 -alias standbykey -storepass android -keypass android -dname "CN=GalaxyStandBy, OU=Personal, O=Personal, L=Seoul, S=Seoul, C=KR"; echo "storeFile=personal-standby.jks" > keystore.properties; echo "storePassword=android" >> keystore.properties; echo "keyAlias=standbykey" >> keystore.properties; echo "keyPassword=android" >> keystore.properties; echo "### SIGNING_KEYSTORE_BASE64 Secret Value" >> $GITHUB_STEP_SUMMARY; echo "```text" >> $GITHUB_STEP_SUMMARY; base64 -w 0 app/personal-standby.jks >> $GITHUB_STEP_SUMMARY; echo "" >> $GITHUB_STEP_SUMMARY; echo "```" >> $GITHUB_STEP_SUMMARY; fi; SHA1_LINE=$(keytool -list -v -keystore app/personal-standby.jks -alias "${KEY_ALIAS:-standbykey}" -storepass "${KEYSTORE_PASSWORD:-android}" | grep -i "SHA1:" || true); echo "### Google Cloud OAuth SHA-1" >> $GITHUB_STEP_SUMMARY; echo "- Package: com.galaxystandby.app" >> $GITHUB_STEP_SUMMARY; echo "- $SHA1_LINE" >> $GITHUB_STEP_SUMMARY'
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
-        with:
-          gradle-version: '8.7'
-      - name: Build Debug APK
-        run: 'if [ ! -f "settings.gradle.kts" ] && [ -f "GalaxyStandBy/settings.gradle.kts" ]; then cd GalaxyStandBy; fi; gradle assembleDebug --no-daemon'
-      - name: Clean Up Temporary Keystore Files
-        if: always()
-        run: 'rm -f app/personal-standby.jks keystore.properties GalaxyStandBy/app/personal-standby.jks GalaxyStandBy/keystore.properties'
-      - name: Upload APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: GalaxyStandBy-S25-APK
-          path: '**/app/build/outputs/apk/debug/app-debug.apk'
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.galaxystandby.app">
+
+    <!-- 네트워크 권한: Google Tasks API 동기화용 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- 기기에 동기화된 Google 캘린더 일정을 읽기 위한 권한 -->
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+
+    <!-- 화면 유지 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <application
+        android:allowBackup="true"
+        android:label="Galaxy StandBy"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:launchMode="singleTask"
+            android:screenOrientation="fullSensor"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.DESK_DOCK" />
+            </intent-filter>
+        </activity>
+
+    </application>
+
+</manifest>
