@@ -1,0 +1,1461 @@
+package com.galaxystandby.app
+
+import android.Manifest
+import android.accounts.Account
+import android.app.AlarmManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.VerticalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.CalendarToday
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.TaskAlt
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.google.android.gms.auth.UserRecoverableAuthException
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.Scope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var repository: GoogleWorkspaceRepository
+    private var settingsState = mutableStateOf(StandBySettings())
+
+    // 충전 케이블 분리 시 자동 종료를 위한 브로드캐스트 리시버 (갤럭시 모드 및 루틴 보조)
+    private val powerDisconnectReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_POWER_DISCONNECTED) {
+                if (settingsState.value.autoCloseOnUnplug) {
+                    finishAndRemoveTask()
+                }
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        repository = GoogleWorkspaceRepository(applicationContext)
+        loadSavedSettings()
+
+        // 1. 화면 항상 켜짐 유지 (AOD/스탠바이 모드 필수) 및 잠금화면 위 표시
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
+
+        // 2. 상·하단 시스템 바(상태 표시줄, 내비게이션 바) 숨김 (풀스크린 몰입 모드)
+        hideSystemBars()
+
+        // 3. 충전 해제 감지 리시버 등록
+        registerReceiver(powerDisconnectReceiver, IntentFilter(Intent.ACTION_POWER_DISCONNECTED))
+
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme(background = Color.Black, surface = Color.Black)) {
+                StandByRootScreen(
+                    repository = repository,
+                    settings = settingsState.value,
+                    onUpdateSettings = { updated ->
+                        settingsState.value = updated
+                        saveSettings(updated)
+                    }
+                )
+            }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
+    }
+
+    private fun hideSystemBars() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).let { controller ->
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    private fun loadSavedSettings() {
+        val prefs = getSharedPreferences("galaxy_standby_prefs", Context.MODE_PRIVATE)
+        val fontName = prefs.getString("font_style", StandByFontStyle.DEFAULT_SANS.name)
+        val colorName = prefs.getString("color_preset", StandByColorPreset.STANDBY_AMBER.name)
+        val customHue = if (prefs.contains("custom_hue")) prefs.getFloat("custom_hue", 30f) else null
+
+        settingsState.value = StandBySettings(
+            fontStyle = StandByFontStyle.entries.find { it.name == fontName } ?: StandByFontStyle.DEFAULT_SANS,
+            colorPreset = StandByColorPreset.entries.find { it.name == colorName } ?: StandByColorPreset.STANDBY_AMBER,
+            customHue = customHue,
+            clockFontSizeScale = prefs.getFloat("clock_scale", 1.0f),
+            showSeconds = prefs.getBoolean("show_seconds", true),
+            use24HourFormat = prefs.getBoolean("use_24h", false),
+            nightDimLevel = prefs.getFloat("night_dim", 0.85f),
+            autoCloseOnUnplug = prefs.getBoolean("auto_close_unplug", true),
+            burnInProtection = prefs.getBoolean("burn_in_protection", true)
+        )
+    }
+
+    private fun saveSettings(s: StandBySettings) {
+        val prefs = getSharedPreferences("galaxy_standby_prefs", Context.MODE_PRIVATE).edit()
+        prefs.putString("font_style", s.fontStyle.name)
+        prefs.putString("color_preset", s.colorPreset.name)
+        if (s.customHue != null) {
+            prefs.putFloat("custom_hue", s.customHue)
+        } else {
+            prefs.remove("custom_hue")
+        }
+        prefs.putFloat("clock_scale", s.clockFontSizeScale)
+        prefs.putBoolean("show_seconds", s.showSeconds)
+        prefs.putBoolean("use_24h", s.use24HourFormat)
+        prefs.putFloat("night_dim", s.nightDimLevel)
+        prefs.putBoolean("auto_close_unplug", s.autoCloseOnUnplug)
+        prefs.putBoolean("burn_in_protection", s.burnInProtection)
+        prefs.apply()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        try {
+            unregisterReceiver(powerDisconnectReceiver)
+        } catch (_: Exception) {}
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun StandByRootScreen(
+    repository: GoogleWorkspaceRepository,
+    settings: StandBySettings,
+    onUpdateSettings: (StandBySettings) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val gso = remember {
+        GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+            .requestEmail()
+            .requestScopes(Scope("https://www.googleapis.com/auth/tasks"))
+            .build()
+    }
+    val googleSignInClient = remember { GoogleSignIn.getClient(context, gso) }
+
+    // 실시간 시계 상태 (1초 주기 갱신)
+    var currentTimeMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            currentTimeMillis = System.currentTimeMillis()
+            delay(1000L)
+        }
+    }
+
+    // OLED 번인 방지 픽셀 시프트 (1분마다 반경 4px 내에서 미세 원형 이동)
+    val minuteTick = (currentTimeMillis / 60_000L).toInt()
+    val burnInOffset = remember(minuteTick, settings.burnInProtection) {
+        if (!settings.burnInProtection) IntOffset.Zero
+        else {
+            val angle = (minuteTick % 12) * (Math.PI / 6.0)
+            IntOffset(
+                x = (cos(angle) * 4.0).roundToInt(),
+                y = (sin(angle) * 4.0).roundToInt()
+            )
+        }
+    }
+
+    // 캘린더 권한 상태
+    var hasCalendarPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALENDAR) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    // Google 계정 로그인 상태 (Google Tasks 연동용)
+    var googleAccount by remember {
+        mutableStateOf<Account?>(GoogleSignIn.getLastSignedInAccount(context)?.account)
+    }
+
+    // 동기화된 데이터 상태 및 오류 메시지 상태
+    var calendarEvents by remember { mutableStateOf<List<CalendarEventItem>>(emptyList()) }
+    var googleTasks by remember { mutableStateOf<List<GoogleTaskItem>>(emptyList()) }
+    var tasksError by remember { mutableStateOf<String?>(null) }
+    var pendingConsentIntent by remember { mutableStateOf<Intent?>(null) }
+    var isSyncing by remember { mutableStateOf(false) }
+
+    // 설정 모달 표시 상태
+    var showSettingsModal by remember { mutableStateOf(false) }
+
+    // 데이터 동기화 함수
+    fun refreshAllData() {
+        scope.launch {
+            isSyncing = true
+            if (hasCalendarPermission) {
+                calendarEvents = repository.fetchUpcomingCalendarEvents()
+            }
+            googleAccount?.let { account ->
+                val result = repository.fetchGoogleTasks(account)
+                result.onSuccess {
+                    googleTasks = it
+                    tasksError = null
+                    pendingConsentIntent = null
+                }.onFailure { err ->
+                    if (err is UserRecoverableAuthException && err.intent != null) {
+                        pendingConsentIntent = err.intent
+                        tasksError = "Google Tasks 접근 권한 승인이 필요합니다. 여기를 터치해 권한을 허용해 주세요."
+                    } else {
+                        tasksError = "Tasks 동기화 오류: ${err.localizedMessage ?: "네트워크 또는 OAuth 설정을 확인해 주세요."}"
+                    }
+                }
+            }
+            isSyncing = false
+        }
+    }
+
+    // 캘린더 권한 런처
+    val calendarPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCalendarPermission = granted
+        if (granted) refreshAllData()
+    }
+
+    // Google OAuth 권한 추가 승인 런처 (UserRecoverableAuthException 대응)
+    val consentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { _ ->
+        pendingConsentIntent = null
+        refreshAllData()
+    }
+
+    // Google 로그인 런처 (Google Tasks 스코프 포함)
+    val googleSignInLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { activityResult ->
+        try {
+            val task = GoogleSignIn.getSignedInAccountFromIntent(activityResult.data)
+            val signedInAccount = task.getResult(ApiException::class.java)
+            googleAccount = signedInAccount.account
+            tasksError = null
+            refreshAllData()
+        } catch (e: ApiException) {
+            val fallbackAccount = GoogleSignIn.getLastSignedInAccount(context)?.account
+            if (fallbackAccount != null) {
+                googleAccount = fallbackAccount
+                refreshAllData()
+            } else {
+                tasksError = "Google 로그인 실패 (코드 ${e.statusCode}): Google Cloud OAuth SHA-1 지문 및 패키지명을 확인해 주세요."
+            }
+        }
+    }
+
+    // 앱 시작 시 기존 로그인 세션 자동 갱신(silentSignIn) 시도
+    LaunchedEffect(Unit) {
+        googleSignInClient.silentSignIn().addOnSuccessListener { account ->
+            if (account.account != null) {
+                googleAccount = account.account
+            }
+        }
+    }
+
+    // 최초 진입 및 5분마다 자동 백그라운드 리프레시
+    LaunchedEffect(hasCalendarPermission, googleAccount) {
+        if (!hasCalendarPermission) {
+            calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
+        }
+        while (true) {
+            refreshAllData()
+            delay(5 * 60 * 1000L)
+        }
+    }
+
+    // 좌측 패널 세로 페이저 (0: 메인 시계, 1: 배터리/충전/다음 알람 상세, 2: 이번 달 미니 달력)
+    val leftPagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
+    // 우측 패널 세로 페이저 (0: 오늘·내일 구글 캘린더 일정, 1: Google Tasks 할 일, 2: 일정+할 일 통합 보드)
+    val rightPagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .alpha(settings.nightDimLevel)
+            .padding(horizontal = 28.dp, vertical = 18.dp)
+            .offset { burnInOffset }
+    ) {
+        // 메인 가로 2분할 레이아웃 (좌우 각각 세로 스와이프 및 내부 세로 스크롤 지원)
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.spacedBy(28.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // ================= [좌측 영역: 시계 & 시스템 상태 (세로 3페이지)] =================
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .combinedClickable(
+                        onClick = {},
+                        onLongClick = { showSettingsModal = true }
+                    )
+            ) {
+                VerticalPager(
+                    state = leftPagerState,
+                    modifier = Modifier.fillMaxSize()
+                ) { page ->
+                    when (page) {
+                        0 -> LeftClockMainPage(
+                            currentTimeMillis = currentTimeMillis,
+                            settings = settings,
+                            onOpenSettings = { showSettingsModal = true }
+                        )
+                        1 -> LeftBatteryAndAlarmPage(
+                            currentTimeMillis = currentTimeMillis,
+                            settings = settings
+                        )
+                        2 -> LeftMiniMonthCalendarPage(
+                            currentTimeMillis = currentTimeMillis,
+                            events = calendarEvents,
+                            settings = settings
+                        )
+                    }
+                }
+
+                VerticalPageIndicator(
+                    pageCount = 3,
+                    currentPage = leftPagerState.currentPage,
+                    activeColor = settings.activePrimaryColor,
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 4.dp)
+                )
+            }
+
+            // 중앙 미세 구분선
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .fillMaxHeight(0.82f)
+                    .background(Color.White.copy(alpha = 0.12f))
+            )
+
+            // ================= [우측 영역: 구글 캘린더 & 할 일 (세로 3페이지)] =================
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+            ) {
+                VerticalPager(
+                    state = rightPagerState,
+                    modifier = Modifier.fillMaxSize()
+                ) { page ->
+                    when (page) {
+                        0 -> RightGoogleCalendarPage(
+                            events = calendarEvents,
+                            hasPermission = hasCalendarPermission,
+                            settings = settings,
+                            isSyncing = isSyncing,
+                            onRequestPermission = {
+                                calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
+                            },
+                            onRefresh = { refreshAllData() }
+                        )
+                        1 -> RightGoogleTasksPage(
+                            tasks = googleTasks,
+                            googleAccount = googleAccount,
+                            errorMessage = tasksError,
+                            settings = settings,
+                            onConnectGoogleTasks = {
+                                googleSignInLauncher.launch(googleSignInClient.signInIntent)
+                            },
+                            onErrorBannerClick = {
+                                val consent = pendingConsentIntent
+                                if (consent != null) {
+                                    consentLauncher.launch(consent)
+                                } else {
+                                    tasksError = null
+                                    refreshAllData()
+                                }
+                            },
+                            onToggleTask = { task ->
+                                val acct = googleAccount ?: return@RightGoogleTasksPage
+                                val previousTasks = googleTasks
+                                scope.launch {
+                                    // 1. UI 즉시 반영 (Optimistic Update)
+                                    googleTasks = previousTasks.map {
+                                        if (it.id == task.id) it.copy(isCompleted = !it.isCompleted) else it
+                                    }
+                                    tasksError = null
+
+                                    // 2. Google Tasks API PATCH (POST + X-HTTP-Method-Override: PATCH) 호출
+                                    val result = repository.toggleGoogleTaskStatus(acct, task)
+                                    result.onSuccess {
+                                        refreshAllData()
+                                    }.onFailure { err ->
+                                        // 3. 실패 시 체크 상태를 원래대로 즉시 복구하고 사용자에게 오류 표시
+                                        googleTasks = previousTasks
+                                        if (err is UserRecoverableAuthException && err.intent != null) {
+                                            pendingConsentIntent = err.intent
+                                            tasksError = "권한 승인이 필요합니다. 이 알림을 터치해 Google Tasks 권한을 허용해 주세요."
+                                        } else {
+                                            tasksError = "할 일 상태 변경 실패(원래 상태로 복구됨): ${err.localizedMessage ?: "네트워크 오류"}"
+                                        }
+                                    }
+                                }
+                            },
+                            onRefresh = { refreshAllData() }
+                        )
+                        2 -> RightCombinedSummaryPage(
+                            events = calendarEvents,
+                            tasks = googleTasks,
+                            settings = settings
+                        )
+                    }
+                }
+
+                VerticalPageIndicator(
+                    pageCount = 3,
+                    currentPage = rightPagerState.currentPage,
+                    activeColor = settings.activePrimaryColor,
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 2.dp)
+                )
+            }
+        }
+
+        // 우측 상단 미니 설정 & 동기화 아이콘
+        Row(
+            modifier = Modifier.align(Alignment.TopEnd),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            IconButton(
+                onClick = { refreshAllData() },
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = "동기화 새로고침",
+                    tint = Color.White.copy(alpha = 0.35f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            IconButton(
+                onClick = { showSettingsModal = true },
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Settings,
+                    contentDescription = "폰트 및 색상 설정",
+                    tint = Color.White.copy(alpha = 0.35f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        // 폰트·색상 커스터마이징 모달 시트
+        AnimatedVisibility(
+            visible = showSettingsModal,
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            CustomizationDialog(
+                settings = settings,
+                onUpdateSettings = onUpdateSettings,
+                onDismiss = { showSettingsModal = false }
+            )
+        }
+    }
+}
+
+@Composable
+fun LeftClockMainPage(
+    currentTimeMillis: Long,
+    settings: StandBySettings,
+    onOpenSettings: () -> Unit
+) {
+    val timePattern = if (settings.use24HourFormat) "HH:mm" else "hh:mm"
+    val timeText = remember(currentTimeMillis, settings.use24HourFormat) {
+        SimpleDateFormat(timePattern, Locale.KOREA).format(Date(currentTimeMillis))
+    }
+    val secondsText = remember(currentTimeMillis) {
+        SimpleDateFormat(":ss", Locale.KOREA).format(Date(currentTimeMillis))
+    }
+    val amPmText = remember(currentTimeMillis) {
+        SimpleDateFormat("a", Locale.KOREA).format(Date(currentTimeMillis))
+    }
+    val dateText = remember(currentTimeMillis) {
+        SimpleDateFormat("M월 d일 EEEE", Locale.KOREA).format(Date(currentTimeMillis))
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(end = 16.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.Start
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = dateText,
+                color = settings.activeSecondaryColor,
+                fontFamily = settings.fontStyle.fontFamily,
+                fontSize = (22f * settings.clockFontSizeScale).sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            if (!settings.use24HourFormat) {
+                Surface(
+                    color = settings.activePrimaryColor.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = amPmText,
+                        color = settings.activePrimaryColor,
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        Row(
+            verticalAlignment = Alignment.Bottom
+        ) {
+            Text(
+                text = timeText,
+                color = settings.activePrimaryColor,
+                fontFamily = settings.fontStyle.fontFamily,
+                fontSize = (104f * settings.clockFontSizeScale).sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-2).sp
+            )
+            if (settings.showSeconds) {
+                Text(
+                    text = secondsText,
+                    color = settings.activeSecondaryColor.copy(alpha = 0.75f),
+                    fontFamily = settings.fontStyle.fontFamily,
+                    fontSize = (34f * settings.clockFontSizeScale).sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(bottom = 16.dp, start = 4.dp)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Text(
+            text = "위·아래로 스와이프하여 배터리/달력 보기 · 길게 눌러 스타일 변경",
+            color = Color.White.copy(alpha = 0.28f),
+            fontFamily = settings.fontStyle.fontFamily,
+            fontSize = 12.sp,
+            modifier = Modifier.clickable { onOpenSettings() }
+        )
+    }
+}
+
+@Composable
+fun LeftBatteryAndAlarmPage(
+    currentTimeMillis: Long,
+    settings: StandBySettings
+) {
+    val context = LocalContext.current
+    val batteryStatus = remember(currentTimeMillis / 10_000L) {
+        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+        val pct = if (level >= 0 && scale > 0) (level * 100) / scale else 100
+        val plugged = intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+        val plugLabel = when (plugged) {
+            BatteryManager.BATTERY_PLUGGED_WIRELESS -> "무선 충전 중"
+            BatteryManager.BATTERY_PLUGGED_AC -> "초고속/유선 충전 중"
+            BatteryManager.BATTERY_PLUGGED_USB -> "USB 충전 중"
+            else -> "배터리 사용 중"
+        }
+        val tempTenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+        Triple(pct, plugLabel, tempTenths / 10.0f)
+    }
+
+    val nextAlarmText = remember(currentTimeMillis / 30_000L) {
+        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+        val next = am?.nextAlarmClock
+        if (next != null) {
+            SimpleDateFormat("EEE a h:mm", Locale.KOREA).format(Date(next.triggerTime))
+        } else {
+            "예정된 알람 없음"
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(end = 16.dp),
+        verticalArrangement = Arrangement.Center
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = Icons.Default.BatteryChargingFull,
+                contentDescription = null,
+                tint = settings.activePrimaryColor,
+                modifier = Modifier.size(36.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "${batteryStatus.first}%",
+                color = settings.activePrimaryColor,
+                fontFamily = settings.fontStyle.fontFamily,
+                fontSize = 68.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        Text(
+            text = "${batteryStatus.second} · 기기 온도 ${batteryStatus.third}°C",
+            color = settings.activeSecondaryColor,
+            fontFamily = settings.fontStyle.fontFamily,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Medium
+        )
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        Surface(
+            color = Color.White.copy(alpha = 0.06f),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth(0.9f)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    text = "다음 알람",
+                    color = Color.White.copy(alpha = 0.5f),
+                    fontFamily = settings.fontStyle.fontFamily,
+                    fontSize = 13.sp
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = nextAlarmText,
+                    color = Color.White,
+                    fontFamily = settings.fontStyle.fontFamily,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun LeftMiniMonthCalendarPage(
+    currentTimeMillis: Long,
+    events: List<CalendarEventItem>,
+    settings: StandBySettings
+) {
+    val cal = remember(currentTimeMillis / 60_000L) {
+        Calendar.getInstance().apply { timeInMillis = currentTimeMillis }
+    }
+    val todayDay = cal.get(Calendar.DAY_OF_MONTH)
+    val monthHeader = remember(currentTimeMillis / 60_000L) {
+        SimpleDateFormat("yyyy년 M월", Locale.KOREA).format(Date(currentTimeMillis))
+    }
+
+    val firstDayOffset = remember(currentTimeMillis / 60_000L) {
+        val temp = (cal.clone() as Calendar).apply { set(Calendar.DAY_OF_MONTH, 1) }
+        temp.get(Calendar.DAY_OF_WEEK) - 1
+    }
+    val maxDays = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(end = 16.dp),
+        verticalArrangement = Arrangement.Center
+    ) {
+        Text(
+            text = monthHeader,
+            color = settings.activePrimaryColor,
+            fontFamily = settings.fontStyle.fontFamily,
+            fontSize = 24.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+
+        val dayLabels = listOf("일", "월", "화", "수", "목", "금", "토")
+        Row(modifier = Modifier.fillMaxWidth()) {
+            dayLabels.forEach { label ->
+                Text(
+                    text = label,
+                    color = settings.activeSecondaryColor.copy(alpha = 0.7f),
+                    fontFamily = settings.fontStyle.fontFamily,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+
+        val totalCells = firstDayOffset + maxDays
+        val rows = (totalCells + 6) / 7
+        for (r in 0 until rows) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 3.dp)
+            ) {
+                for (c in 0 until 7) {
+                    val cellIndex = r * 7 + c
+                    val dayNum = cellIndex - firstDayOffset + 1
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (dayNum in 1..maxDays) {
+                            val isToday = (dayNum == todayDay)
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isToday) settings.activePrimaryColor else Color.Transparent
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = dayNum.toString(),
+                                    color = if (isToday) Color.Black else Color.White.copy(alpha = 0.85f),
+                                    fontFamily = settings.fontStyle.fontFamily,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (isToday) FontWeight.Bold else FontWeight.Normal
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun RightGoogleCalendarPage(
+    events: List<CalendarEventItem>,
+    hasPermission: Boolean,
+    settings: StandBySettings,
+    isSyncing: Boolean,
+    onRequestPermission: () -> Unit,
+    onRefresh: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(end = 14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.CalendarToday,
+                    contentDescription = null,
+                    tint = settings.activePrimaryColor,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = "Google 캘린더 (오늘·내일)",
+                    color = settings.activePrimaryColor,
+                    fontFamily = settings.fontStyle.fontFamily,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Text(
+                text = if (isSyncing) "동기화 중..." else "${events.size}건",
+                color = settings.activeSecondaryColor.copy(alpha = 0.7f),
+                fontFamily = settings.fontStyle.fontFamily,
+                fontSize = 13.sp
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (!hasPermission) {
+            Surface(
+                color = Color.White.copy(alpha = 0.08f),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onRequestPermission() }
+            ) {
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Text(
+                        text = "캘린더 접근 권한이 필요합니다",
+                        color = Color.White,
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "잠금 해제 상태에서 여기를 터치해 권한을 허용하면 갤럭시에 연동된 Google 캘린더 일정을 즉시 불러옵니다.",
+                        color = Color.White.copy(alpha = 0.7f),
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+        } else if (events.isEmpty()) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Column {
+                    Text(
+                        text = "오늘과 내일 예정된 일정이 없습니다",
+                        color = Color.White.copy(alpha = 0.75f),
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "위로 스와이프하여 Google Tasks 할 일 목록을 확인하세요.",
+                        color = Color.White.copy(alpha = 0.4f),
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 16.dp)
+            ) {
+                items(events, key = { "${it.id}_${it.startTimeMillis}_${it.isTomorrow}" }) { event ->
+                    CalendarEventCard(event = event, settings = settings)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CalendarEventCard(
+    event: CalendarEventItem,
+    settings: StandBySettings
+) {
+    val timeFormatter = remember { SimpleDateFormat("a h:mm", Locale.KOREA) }
+    val dayPrefix = if (event.isTomorrow) "내일" else "오늘"
+    val timeLabel = if (event.isAllDay) {
+        "$dayPrefix · 하루 종일"
+    } else {
+        "$dayPrefix · ${timeFormatter.format(Date(event.startTimeMillis))} - ${timeFormatter.format(Date(event.endTimeMillis))}"
+    }
+
+    Surface(
+        color = Color.White.copy(alpha = 0.07f),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(4.dp)
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(if (event.isTomorrow) settings.activeSecondaryColor else settings.activePrimaryColor)
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = event.title,
+                    color = Color.White,
+                    fontFamily = settings.fontStyle.fontFamily,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = timeLabel,
+                        color = settings.activeSecondaryColor,
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontSize = 13.sp
+                    )
+                    if (!event.location.isNullOrBlank()) {
+                        Text(
+                            text = "· ${event.location}",
+                            color = Color.White.copy(alpha = 0.55f),
+                            fontFamily = settings.fontStyle.fontFamily,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun RightGoogleTasksPage(
+    tasks: List<GoogleTaskItem>,
+    googleAccount: Account?,
+    errorMessage: String?,
+    settings: StandBySettings,
+    onConnectGoogleTasks: () -> Unit,
+    onErrorBannerClick: () -> Unit,
+    onToggleTask: (GoogleTaskItem) -> Unit,
+    onRefresh: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(end = 14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.TaskAlt,
+                    contentDescription = null,
+                    tint = settings.activePrimaryColor,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = "Google Tasks 할 일",
+                    color = settings.activePrimaryColor,
+                    fontFamily = settings.fontStyle.fontFamily,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Text(
+                text = "${tasks.count { !it.isCompleted }}개 남음",
+                color = settings.activeSecondaryColor.copy(alpha = 0.7f),
+                fontFamily = settings.fontStyle.fontFamily,
+                fontSize = 13.sp
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // 할 일 목록이 있을 때도 API 실패/권한 오류 메시지를 상단 배너로 명확히 표시
+        if (!errorMessage.isNullOrBlank()) {
+            Surface(
+                color = Color(0xFFFF3B30).copy(alpha = 0.18f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .clickable { onErrorBannerClick() }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ErrorOutline,
+                        contentDescription = null,
+                        tint = Color(0xFFFF6961),
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = errorMessage,
+                        color = Color(0xFFFFB4AB),
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        if (googleAccount == null) {
+            Surface(
+                color = Color.White.copy(alpha = 0.08f),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onConnectGoogleTasks() }
+            ) {
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Text(
+                        text = "Google 계정 연결하기 (Google Tasks 동기화)",
+                        color = settings.activePrimaryColor,
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "잠금 해제 상태에서 터치하여 Google 계정을 선택하면 기본 할 일 목록(최대 30개)을 불러오고 완료 처리할 수 있습니다.",
+                        color = Color.White.copy(alpha = 0.72f),
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+        } else if (tasks.isEmpty()) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Column {
+                    Text(
+                        text = if (errorMessage != null) "할 일 목록을 불러오지 못했습니다" else "등록된 Google Tasks 할 일이 없습니다",
+                        color = Color.White.copy(alpha = 0.75f),
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "계정: ${googleAccount.name} (터치하여 다시 시도)",
+                        color = settings.activeSecondaryColor.copy(alpha = 0.6f),
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontSize = 12.sp,
+                        modifier = Modifier.clickable { onRefresh() }
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 16.dp)
+            ) {
+                items(tasks, key = { it.id }) { task ->
+                    Surface(
+                        color = Color.White.copy(alpha = if (task.isCompleted) 0.03f else 0.07f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onToggleTask(task) }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (task.isCompleted) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                contentDescription = null,
+                                tint = if (task.isCompleted) settings.activeSecondaryColor.copy(alpha = 0.45f) else settings.activePrimaryColor,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = task.title,
+                                    color = if (task.isCompleted) Color.White.copy(alpha = 0.4f) else Color.White,
+                                    fontFamily = settings.fontStyle.fontFamily,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    textDecoration = if (task.isCompleted) TextDecoration.LineThrough else TextDecoration.None,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (!task.notes.isNullOrBlank()) {
+                                    Text(
+                                        text = task.notes,
+                                        color = Color.White.copy(alpha = 0.45f),
+                                        fontFamily = settings.fontStyle.fontFamily,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun RightCombinedSummaryPage(
+    events: List<CalendarEventItem>,
+    tasks: List<GoogleTaskItem>,
+    settings: StandBySettings
+) {
+    val pendingTasks = tasks.filter { !it.isCompleted }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(end = 14.dp)
+    ) {
+        Text(
+            text = "오늘·내일 브리핑 (일정 + 할 일)",
+            color = settings.activePrimaryColor,
+            fontFamily = settings.fontStyle.fontFamily,
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(bottom = 16.dp)
+        ) {
+            item {
+                Text(
+                    text = "주요 일정 (${events.size})",
+                    color = settings.activeSecondaryColor,
+                    fontFamily = settings.fontStyle.fontFamily,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            if (events.isEmpty()) {
+                item {
+                    Text(
+                        text = "예정된 일정 없음",
+                        color = Color.White.copy(alpha = 0.45f),
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontSize = 14.sp
+                    )
+                }
+            } else {
+                items(events.take(3)) { ev ->
+                    CalendarEventCard(event = ev, settings = settings)
+                }
+            }
+
+            item {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "미완료 할 일 (${pendingTasks.size})",
+                    color = settings.activeSecondaryColor,
+                    fontFamily = settings.fontStyle.fontFamily,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            if (pendingTasks.isEmpty()) {
+                item {
+                    Text(
+                        text = "남은 할 일 없음",
+                        color = Color.White.copy(alpha = 0.45f),
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontSize = 14.sp
+                    )
+                }
+            } else {
+                items(pendingTasks.take(5)) { t ->
+                    Text(
+                        text = "• ${t.title}",
+                        color = Color.White.copy(alpha = 0.9f),
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontSize = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun VerticalPageIndicator(
+    pageCount: Int,
+    currentPage: Int,
+    activeColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        repeat(pageCount) { index ->
+            val isSelected = (index == currentPage)
+            Box(
+                modifier = Modifier
+                    .width(4.dp)
+                    .height(if (isSelected) 16.dp else 6.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (isSelected) activeColor else Color.White.copy(alpha = 0.22f)
+                    )
+            )
+        }
+    }
+}
+
+@Composable
+fun CustomizationDialog(
+    settings: StandBySettings,
+    onUpdateSettings: (StandBySettings) -> Unit,
+    onDismiss: () -> Unit
+) {
+    Surface(
+        color = Color(0xFF141416),
+        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier
+            .fillMaxWidth(0.86f)
+            .fillMaxHeight(0.90f)
+            .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(22.dp))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(22.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "스탠바이 폰트 · 색상 · 화면 커스터마이징",
+                    color = Color.White,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "닫기", tint = Color.White)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                item {
+                    Text("테마 색상 프리셋", color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        StandByColorPreset.entries.forEach { preset ->
+                            val selected = (settings.customHue == null && settings.colorPreset == preset)
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.clickable {
+                                    onUpdateSettings(settings.copy(colorPreset = preset, customHue = null))
+                                }
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(preset.primaryColor)
+                                        .border(
+                                            width = if (selected) 3.dp else 1.dp,
+                                            color = if (selected) Color.White else Color.Transparent,
+                                            shape = CircleShape
+                                        )
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = preset.label.substringBefore(" "),
+                                    color = if (selected) Color.White else Color.White.copy(alpha = 0.55f),
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    Text(
+                        text = "자유 색상 조절 슬라이더 (커스텀 컬러)",
+                        color = Color.White.copy(alpha = 0.8f),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Slider(
+                        value = settings.customHue ?: 35f,
+                        onValueChange = { hue ->
+                            onUpdateSettings(settings.copy(customHue = hue))
+                        },
+                        valueRange = 0f..360f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = settings.activePrimaryColor,
+                            activeTrackColor = settings.activePrimaryColor
+                        )
+                    )
+                }
+
+                item {
+                    Text("폰트 스타일", color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        StandByFontStyle.entries.forEach { font ->
+                            val selected = (settings.fontStyle == font)
+                            Surface(
+                                color = if (selected) settings.activePrimaryColor.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable { onUpdateSettings(settings.copy(fontStyle = font)) }
+                            ) {
+                                Text(
+                                    text = font.label,
+                                    color = if (selected) settings.activePrimaryColor else Color.White,
+                                    fontFamily = font.fontFamily,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(20.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "시계 글자 크기 배율 (${(settings.clockFontSizeScale * 100).roundToInt()}%)",
+                                color = Color.White.copy(alpha = 0.8f),
+                                fontSize = 13.sp
+                            )
+                            Slider(
+                                value = settings.clockFontSizeScale,
+                                onValueChange = { onUpdateSettings(settings.copy(clockFontSizeScale = it)) },
+                                valueRange = 0.75f..1.25f
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "화면 텍스트 밝기 (${(settings.nightDimLevel * 100).roundToInt()}%)",
+                                color = Color.White.copy(alpha = 0.8f),
+                                fontSize = 13.sp
+                            )
+                            Slider(
+                                value = settings.nightDimLevel,
+                                onValueChange = { onUpdateSettings(settings.copy(nightDimLevel = it)) },
+                                valueRange = 0.20f..1.0f
+                            )
+                        }
+                    }
+                }
+
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilterChip(
+                            selected = settings.showSeconds,
+                            onClick = { onUpdateSettings(settings.copy(showSeconds = !settings.showSeconds)) },
+                            label = { Text("초(:ss) 표시") }
+                        )
+                        FilterChip(
+                            selected = settings.use24HourFormat,
+                            onClick = { onUpdateSettings(settings.copy(use24HourFormat = !settings.use24HourFormat)) },
+                            label = { Text("24시간제 표시") }
+                        )
+                        FilterChip(
+                            selected = settings.autoCloseOnUnplug,
+                            onClick = { onUpdateSettings(settings.copy(autoCloseOnUnplug = !settings.autoCloseOnUnplug)) },
+                            label = { Text("충전 해제 시 자동 닫기") }
+                        )
+                        FilterChip(
+                            selected = settings.burnInProtection,
+                            onClick = { onUpdateSettings(settings.copy(burnInProtection = !settings.burnInProtection)) },
+                            label = { Text("OLED 번인 보호 이동") }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

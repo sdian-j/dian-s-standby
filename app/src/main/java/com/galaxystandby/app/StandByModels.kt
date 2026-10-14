@@ -1,0 +1,58 @@
+package com.galaxystandby.app
+
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+
+data class CalendarEventItem(
+    val id: Long,
+    val title: String,
+    val startTimeMillis: Long,
+    val endTimeMillis: Long,
+    val isAllDay: Boolean,
+    val isTomorrow: Boolean,
+    val location: String?,
+    val calendarColor: Int?
+)
+
+data class GoogleTaskItem(
+    val id: String,
+    val title: String,
+    val notes: String?,
+    val due: String?,
+    val isCompleted: Boolean,
+    val taskListId: String = "@default"
+)
+
+enum class StandByFontStyle(val label: String, val fontFamily: FontFamily) {
+    DEFAULT_SANS("기본 고딕 (Sans)", FontFamily.SansSerif),
+    ROUNDED_MODERN("모던 라운드 (Monospace)", FontFamily.Monospace),
+    CLASSIC_SERIF("클래식 명조 (Serif)", FontFamily.Serif),
+    CURSIVE_ACCENT("포인트 (Cursive)", FontFamily.Cursive)
+}
+
+enum class StandByColorPreset(val label: String, val primaryColor: Color, val secondaryColor: Color) {
+    IOS_NIGHT_RED("나이트 레드 (야간 눈부심 방지)", Color(0xFFFF3B30), Color(0xFFFF6961)),
+    STANDBY_AMBER("스탠바이 앰버", Color(0xFFFF9F0A), Color(0xFFFFD60A)),
+    PURE_WHITE("퓨어 화이트", Color(0xFFFFFFFF), Color(0xFFAEAEB2)),
+    CYBER_CYAN("네온 시안", Color(0xFF32ADE6), Color(0xFF64D2FF)),
+    MINT_GREEN("민트 그린", Color(0xFF30D158), Color(0xFF63E6E2)),
+    LAVENDER_PURPLE("라벤더 퍼플", Color(0xFFBF5AF2), Color(0xFFDA8FFF))
+}
+
+data class StandBySettings(
+    val fontStyle: StandByFontStyle = StandByFontStyle.DEFAULT_SANS,
+    val colorPreset: StandByColorPreset = StandByColorPreset.STANDBY_AMBER,
+    val customHue: Float? = null,
+    val clockFontSizeScale: Float = 1.0f,
+    val showSeconds: Boolean = true,
+    val use24HourFormat: Boolean = false,
+    val nightDimLevel: Float = 0.85f,
+    val autoCloseOnUnplug: Boolean = true,
+    val burnInProtection: Boolean = true
+) {
+    val activePrimaryColor: Color
+        get() = customHue?.let { Color.hsv(it, 0.78f, 1.0f) } ?: colorPreset.primaryColor
+
+    val activeSecondaryColor: Color
+        get() = customHue?.let { Color.hsv(it, 0.45f, 0.90f) } ?: colorPreset.secondaryColor
+}
