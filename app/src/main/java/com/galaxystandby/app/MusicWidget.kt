@@ -1,0 +1,592 @@
+package com.galaxystandby.app
+
+import android.widget.Toast
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.automirrored.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import kotlin.math.roundToInt
+
+/**
+ * GalaxyStandBy 음악 제어 위젯
+ *
+ * StandBy의 좌우 Pager에 유기적으로 결합되어 미디어 세션 제어,
+ * 트랙 정보 표시, 볼륨 조절(STREAM_MUSIC), 음악 앱 빠른 실행을 지원합니다.
+ */
+@Composable
+fun MusicWidget(
+    settings: StandBySettings,
+    isPortrait: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    // 알림 접근 권한 및 미디어 세션 상태
+    var hasNotificationAccess by remember { mutableStateOf(MusicManager.isNotificationListenerGranted(context)) }
+    val playbackState by MusicManager.playbackState.collectAsState()
+
+    // 미디어 오디오 볼륨 상태 (STREAM_MUSIC)
+    var currentVolume by remember { mutableIntStateOf(MusicManager.getMediaVolume(context)) }
+    val maxVolume = remember { MusicManager.getMaxMediaVolume(context) }
+
+    // 설치된 음악 앱 목록
+    var supportedApps by remember { mutableStateOf(MusicManager.getSupportedMusicApps(context)) }
+
+    // 화면 복귀(ON_RESUME) 시 권한 상태 및 세션/볼륨 재확인
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasNotificationAccess = MusicManager.isNotificationListenerGranted(context)
+                MusicManager.refreshActiveSessions()
+                currentVolume = MusicManager.getMediaVolume(context)
+                supportedApps = MusicManager.getSupportedMusicApps(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(horizontal = if (isPortrait) 16.dp else 20.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        // 상단 헤더: 위젯 타이틀 & 활성 앱 뱃지
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.MusicNote,
+                    contentDescription = null,
+                    tint = settings.activePrimaryColor,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "음악 플레이어",
+                    color = Color.White.copy(alpha = 0.8f),
+                    fontFamily = settings.fontStyle.fontFamily,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            if (playbackState.hasActiveSession && playbackState.appName.isNotEmpty()) {
+                Surface(
+                    color = Color.White.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.clickable {
+                        if (playbackState.packageName.isNotEmpty()) {
+                            MusicManager.launchMusicApp(context, playbackState.packageName)
+                        }
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = playbackState.appName,
+                            color = settings.activePrimaryColor,
+                            fontFamily = settings.fontStyle.fontFamily,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = "앱 열기",
+                            tint = settings.activePrimaryColor,
+                            modifier = Modifier.size(11.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // 중앙 콘텐츠 영역: 권한 상태 및 세션 상태에 따른 분기
+        when {
+            // 1. 알림 접근 권한이 없는 경우: 권한 안내 및 설정 열기
+            !hasNotificationAccess -> {
+                PermissionRequestCard(
+                    settings = settings,
+                    supportedApps = supportedApps,
+                    onOpenSettings = { MusicManager.openNotificationListenerSettings(context) },
+                    onLaunchApp = { pkg ->
+                        if (!MusicManager.launchMusicApp(context, pkg)) {
+                            Toast.makeText(context, "앱이 설치되어 있지 않습니다.", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                )
+            }
+
+            // 2. 권한은 있으나 현재 재생 중인 세션이 없는 경우: 대기 상태 및 앱 실행 안내
+            !playbackState.hasActiveSession -> {
+                NoActiveSessionCard(
+                    settings = settings,
+                    supportedApps = supportedApps,
+                    currentVolume = currentVolume,
+                    maxVolume = maxVolume,
+                    onVolumeChange = { vol ->
+                        currentVolume = vol
+                        MusicManager.setMediaVolume(context, vol)
+                    },
+                    onLaunchApp = { pkg ->
+                        if (!MusicManager.launchMusicApp(context, pkg)) {
+                            Toast.makeText(context, "앱이 설치되어 있지 않습니다.", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                )
+            }
+
+            // 3. 활성 미디어 세션이 있는 경우: 앨범 아트, 트랙 정보, 볼륨 및 재생 컨트롤
+            else -> {
+                ActiveSessionCard(
+                    state = playbackState,
+                    settings = settings,
+                    isPortrait = isPortrait,
+                    currentVolume = currentVolume,
+                    maxVolume = maxVolume,
+                    onVolumeChange = { vol ->
+                        currentVolume = vol
+                        MusicManager.setMediaVolume(context, vol)
+                    },
+                    onPlayPause = { MusicManager.togglePlayPause(context) },
+                    onPrevious = { MusicManager.skipPrevious(context) },
+                    onNext = { MusicManager.skipNext(context) }
+                )
+            }
+        }
+
+        // 하단 여백 유지용 미니 Spacer
+        Spacer(modifier = Modifier.height(2.dp))
+    }
+}
+
+/**
+ * 알림 접근 권한 요청 안내 카드
+ */
+@Composable
+private fun PermissionRequestCard(
+    settings: StandBySettings,
+    supportedApps: List<MusicAppItem>,
+    onOpenSettings: () -> Unit,
+    onLaunchApp: (String) -> Unit
+) {
+    Surface(
+        color = Color.White.copy(alpha = 0.06f),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(
+                imageVector = Icons.Default.Security,
+                contentDescription = null,
+                tint = settings.activePrimaryColor,
+                modifier = Modifier.size(32.dp)
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "미디어 제어 알림 접근 권한 필요",
+                color = Color.White,
+                fontFamily = settings.fontStyle.fontFamily,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "재생 중인 곡 정보 표시 및 재생 제어를 위해 '알림 접근 허용'이 필요합니다.\n(알림 텍스트는 수집되거나 저장되지 않습니다)",
+                color = Color.White.copy(alpha = 0.6f),
+                fontFamily = settings.fontStyle.fontFamily,
+                fontSize = 11.sp,
+                textAlign = TextAlign.Center,
+                lineHeight = 15.sp
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Button(
+                onClick = onOpenSettings,
+                colors = ButtonDefaults.buttonColors(containerColor = settings.activePrimaryColor),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.height(36.dp)
+            ) {
+                Text(
+                    text = "설정에서 허용하기",
+                    color = Color.Black,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                )
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+            HorizontalDivider(color = Color.White.copy(alpha = 0.1f), thickness = 1.dp)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Text(
+                text = "빠른 음악 앱 실행",
+                color = Color.White.copy(alpha = 0.5f),
+                fontFamily = settings.fontStyle.fontFamily,
+                fontSize = 11.sp
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly
+            ) {
+                supportedApps.forEach { app ->
+                    MusicAppChip(app = app, onClick = { onLaunchApp(app.packageName) })
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 활성 세션 없음 (대기) 카드
+ */
+@Composable
+private fun NoActiveSessionCard(
+    settings: StandBySettings,
+    supportedApps: List<MusicAppItem>,
+    currentVolume: Int,
+    maxVolume: Int,
+    onVolumeChange: (Int) -> Unit,
+    onLaunchApp: (String) -> Unit
+) {
+    Surface(
+        color = Color.White.copy(alpha = 0.06f),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(
+                imageVector = Icons.Default.MusicNote,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.3f),
+                modifier = Modifier.size(36.dp)
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "재생 중인 음악이 없습니다",
+                color = Color.White,
+                fontFamily = settings.fontStyle.fontFamily,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "아래 음악 앱을 탭하여 재생을 시작하세요",
+                color = Color.White.copy(alpha = 0.5f),
+                fontFamily = settings.fontStyle.fontFamily,
+                fontSize = 12.sp
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // 빠른 음악 앱 실행 칩 목록
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly
+            ) {
+                supportedApps.forEach { app ->
+                    MusicAppChip(app = app, onClick = { onLaunchApp(app.packageName) })
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+            HorizontalDivider(color = Color.White.copy(alpha = 0.08f), thickness = 1.dp)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // 미디어 볼륨 바
+            MediaVolumeRow(
+                settings = settings,
+                currentVolume = currentVolume,
+                maxVolume = maxVolume,
+                onVolumeChange = onVolumeChange
+            )
+        }
+    }
+}
+
+/**
+ * 활성 미디어 세션 재생 카드
+ */
+@Composable
+private fun ActiveSessionCard(
+    state: MediaPlaybackState,
+    settings: StandBySettings,
+    isPortrait: Boolean,
+    currentVolume: Int,
+    maxVolume: Int,
+    onVolumeChange: (Int) -> Unit,
+    onPlayPause: () -> Unit,
+    onPrevious: () -> Unit,
+    onNext: () -> Unit
+) {
+    Surface(
+        color = Color.White.copy(alpha = 0.08f),
+        shape = RoundedCornerShape(20.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            // 상단: 앨범 아트 및 곡/아티스트 정보
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // 앨범 아트 (세션 제공 Bitmap 또는 기본 아이콘)
+                if (state.albumArt != null) {
+                    Image(
+                        bitmap = state.albumArt.asImageBitmap(),
+                        contentDescription = "앨범 아트",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(if (isPortrait) 64.dp else 56.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(if (isPortrait) 64.dp else 56.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.White.copy(alpha = 0.12f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MusicNote,
+                            contentDescription = null,
+                            tint = settings.activePrimaryColor,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(12.dp))
+
+                // 제목 및 아티스트
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = state.title.ifEmpty { "제목 정보 없음" },
+                        color = Color.White,
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontSize = if (isPortrait) 17.sp else 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = state.artist.ifEmpty { state.album.ifEmpty { "아티스트 정보 없음" } },
+                        color = settings.activeSecondaryColor,
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // 미디어 볼륨 조절 슬라이더
+            MediaVolumeRow(
+                settings = settings,
+                currentVolume = currentVolume,
+                maxVolume = maxVolume,
+                onVolumeChange = onVolumeChange
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // 하단: 재생 컨트롤 버튼 (이전 / 재생·일시정지 / 다음)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // 이전 곡
+                IconButton(
+                    onClick = onPrevious,
+                    enabled = state.canSkipPrevious,
+                    modifier = Modifier.size(42.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.SkipPrevious,
+                        contentDescription = "이전 곡",
+                        tint = if (state.canSkipPrevious) Color.White else Color.White.copy(alpha = 0.25f),
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(20.dp))
+
+                // 재생 / 일시정지 (원형 강조 버튼)
+                Surface(
+                    color = settings.activePrimaryColor,
+                    shape = CircleShape,
+                    modifier = Modifier
+                        .size(52.dp)
+                        .clickable { onPlayPause() }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = if (state.isPlaying) "일시정지" else "재생",
+                            tint = Color.Black,
+                            modifier = Modifier.size(30.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(20.dp))
+
+                // 다음 곡
+                IconButton(
+                    onClick = onNext,
+                    enabled = state.canSkipNext,
+                    modifier = Modifier.size(42.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.SkipNext,
+                        contentDescription = "다음 곡",
+                        tint = if (state.canSkipNext) Color.White else Color.White.copy(alpha = 0.25f),
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 미디어 볼륨 슬라이더 행
+ */
+@Composable
+private fun MediaVolumeRow(
+    settings: StandBySettings,
+    currentVolume: Int,
+    maxVolume: Int,
+    onVolumeChange: (Int) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(
+            onClick = { onVolumeChange((currentVolume - 1).coerceAtLeast(0)) },
+            modifier = Modifier.size(28.dp)
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.VolumeDown,
+                contentDescription = "볼륨 줄이기",
+                tint = Color.White.copy(alpha = 0.6f),
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        Slider(
+            value = currentVolume.toFloat(),
+            onValueChange = { onVolumeChange(it.roundToInt()) },
+            valueRange = 0f..maxVolume.toFloat(),
+            steps = if (maxVolume > 1) maxVolume - 1 else 0,
+            colors = SliderDefaults.colors(
+                thumbColor = settings.activePrimaryColor,
+                activeTrackColor = settings.activePrimaryColor,
+                inactiveTrackColor = Color.White.copy(alpha = 0.15f)
+            ),
+            modifier = Modifier
+                .weight(1f)
+                .height(24.dp)
+                .padding(horizontal = 4.dp)
+        )
+        IconButton(
+            onClick = { onVolumeChange((currentVolume + 1).coerceAtMost(maxVolume)) },
+            modifier = Modifier.size(28.dp)
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                contentDescription = "볼륨 높이기",
+                tint = Color.White.copy(alpha = 0.6f),
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+/**
+ * 음악 앱 칩 (설치 여부 표시 및 탭 실행)
+ */
+@Composable
+private fun MusicAppChip(
+    app: MusicAppItem,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = if (app.isInstalled) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.03f),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .clickable(enabled = app.isInstalled) { onClick() }
+            .border(
+                width = 1.dp,
+                color = if (app.isInstalled) Color.White.copy(alpha = 0.15f) else Color.Transparent,
+                shape = RoundedCornerShape(12.dp)
+            )
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = app.name,
+                color = if (app.isInstalled) Color.White else Color.White.copy(alpha = 0.35f),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Spacer(modifier = Modifier.height(1.dp))
+            Text(
+                text = if (app.isInstalled) "실행" else "미설치",
+                color = if (app.isInstalled) Color(0xFF30D158) else Color.White.copy(alpha = 0.25f),
+                fontSize = 9.sp
+            )
+        }
+    }
+}

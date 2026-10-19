@@ -71,6 +71,7 @@ data class StandBySettings(
     val burnInProtection: Boolean = true,
     val selectedCalendarIds: Set<Long>? = null,
     val showGoogleTasks: Boolean = true,
+    val showMusicWidget: Boolean = true,
     val viewMode: StandByViewMode = StandByViewMode.DUAL_SPLIT,
     val photoUris: List<String> = emptyList(),
     val photoIntervalSeconds: Int = 10,
@@ -83,4 +84,3 @@ data class StandBySettings(
     val activeSecondaryColor: Color
         get() = customHue?.let { Color.hsv(it, 0.45f, 0.90f) } ?: colorPreset.secondaryColor
 }
-

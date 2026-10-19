@@ -99,6 +99,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        MusicManager.init(applicationContext)
         repository = GoogleWorkspaceRepository(applicationContext)
         loadSavedSettings()
 
@@ -134,6 +135,11 @@ class MainActivity : ComponentActivity() {
         if (hasFocus) hideSystemBars()
     }
 
+    override fun onResume() {
+        super.onResume()
+        MusicManager.refreshActiveSessions()
+    }
+
     private fun hideSystemBars() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).let { controller ->
@@ -156,6 +162,7 @@ class MainActivity : ComponentActivity() {
             null
         }
 
+        val showMusicWidget = prefs.getBoolean("show_music_widget", true)
         val viewModeName = prefs.getString("view_mode", StandByViewMode.DUAL_SPLIT.name)
         val photoUrisRaw = prefs.getString("photo_uris", "") ?: ""
         val photoUris = if (photoUrisRaw.isNotBlank()) photoUrisRaw.split("\n").filter { it.isNotBlank() } else emptyList()
@@ -175,6 +182,7 @@ class MainActivity : ComponentActivity() {
             burnInProtection = prefs.getBoolean("burn_in_protection", true),
             selectedCalendarIds = calIds,
             showGoogleTasks = prefs.getBoolean("show_google_tasks", true),
+            showMusicWidget = showMusicWidget,
             viewMode = StandByViewMode.entries.find { it.name == viewModeName } ?: StandByViewMode.DUAL_SPLIT,
             photoUris = photoUris,
             photoIntervalSeconds = photoInterval,
@@ -204,6 +212,7 @@ class MainActivity : ComponentActivity() {
             prefs.remove("selected_calendar_ids")
         }
         prefs.putBoolean("show_google_tasks", s.showGoogleTasks)
+        prefs.putBoolean("show_music_widget", s.showMusicWidget)
         prefs.putString("view_mode", s.viewMode.name)
         prefs.putString("photo_uris", s.photoUris.joinToString("\n"))
         prefs.putInt("photo_interval", s.photoIntervalSeconds)
@@ -394,7 +403,8 @@ fun StandByRootScreen(
     val leftPagerState = rememberPagerState(initialPage = leftInitialPage, pageCount = { virtualLoopTotal })
 
     val baseRightCount = if (settings.showGoogleTasks) 3 else 1
-    val rightActualCount = baseRightCount + 1
+    val musicCount = if (settings.showMusicWidget) 1 else 0
+    val rightActualCount = baseRightCount + musicCount + 1
     val rightInitialPage = (virtualLoopTotal / 2) - ((virtualLoopTotal / 2) % rightActualCount)
     val rightPagerState = key(rightActualCount) {
         rememberPagerState(initialPage = rightInitialPage, pageCount = { virtualLoopTotal })
@@ -484,6 +494,13 @@ fun StandByRootScreen(
                             )
                         },
                         onOpenSettings = { showSettingsModal = true }
+                    )
+                } else if (settings.showMusicWidget && page == rightActualCount - 2) {
+                    // 사진 액자 바로 앞 페이지는 음악 제어 위젯
+                    MusicWidget(
+                        settings = settings,
+                        isPortrait = isPortrait,
+                        modifier = Modifier.fillMaxSize()
                     )
                 } else {
                     when (page) {
@@ -1822,6 +1839,37 @@ fun CustomizationDialog(
                             Switch(
                                 checked = settings.showGoogleTasks,
                                 onCheckedChange = { onUpdateSettings(settings.copy(showGoogleTasks = it)) },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = settings.activePrimaryColor,
+                                    checkedTrackColor = settings.activePrimaryColor.copy(alpha = 0.5f)
+                                )
+                            )
+                        }
+                    }
+                }
+
+                item {
+                    Text("음악 제어 및 미디어", color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        color = Color.White.copy(alpha = 0.05f),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("음악 제어 위젯 사용", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text("우측 패널에 음악 플레이어 및 볼륨 제어 위젯 추가", color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp)
+                            }
+                            Switch(
+                                checked = settings.showMusicWidget,
+                                onCheckedChange = { onUpdateSettings(settings.copy(showMusicWidget = it)) },
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = settings.activePrimaryColor,
                                     checkedTrackColor = settings.activePrimaryColor.copy(alpha = 0.5f)
