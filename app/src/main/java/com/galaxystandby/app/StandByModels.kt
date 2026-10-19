@@ -49,6 +49,16 @@ enum class StandByColorPreset(val label: String, val primaryColor: Color, val se
     LAVENDER_PURPLE("라벤더 퍼플", Color(0xFFBF5AF2), Color(0xFFDA8FFF))
 }
 
+enum class PhotoScaleType(val label: String) {
+    CROP("화면 채우기 (Crop)"),
+    FIT("전체 맞추기 (Fit)")
+}
+
+enum class StandByViewMode(val label: String) {
+    DUAL_SPLIT("2분할 (시계 + 캘린더)"),
+    FULL_PHOTO("전체화면 사진 액자")
+}
+
 data class StandBySettings(
     val fontStyle: StandByFontStyle = StandByFontStyle.DEFAULT_SANS,
     val colorPreset: StandByColorPreset = StandByColorPreset.STANDBY_AMBER,
@@ -60,7 +70,12 @@ data class StandBySettings(
     val autoCloseOnUnplug: Boolean = true,
     val burnInProtection: Boolean = true,
     val selectedCalendarIds: Set<Long>? = null,
-    val showGoogleTasks: Boolean = true
+    val showGoogleTasks: Boolean = true,
+    val viewMode: StandByViewMode = StandByViewMode.DUAL_SPLIT,
+    val photoUris: List<String> = emptyList(),
+    val photoIntervalSeconds: Int = 10,
+    val photoScaleType: PhotoScaleType = PhotoScaleType.CROP,
+    val showClockOnPhoto: Boolean = true
 ) {
     val activePrimaryColor: Color
         get() = customHue?.let { Color.hsv(it, 0.78f, 1.0f) } ?: colorPreset.primaryColor

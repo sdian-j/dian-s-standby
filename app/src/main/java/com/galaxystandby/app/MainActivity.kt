@@ -16,6 +16,7 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -150,6 +151,13 @@ class MainActivity : ComponentActivity() {
             null
         }
 
+        val viewModeName = prefs.getString("view_mode", StandByViewMode.DUAL_SPLIT.name)
+        val photoUrisRaw = prefs.getString("photo_uris", "") ?: ""
+        val photoUris = if (photoUrisRaw.isNotBlank()) photoUrisRaw.split("\n").filter { it.isNotBlank() } else emptyList()
+        val photoInterval = prefs.getInt("photo_interval", 10)
+        val photoScaleName = prefs.getString("photo_scale", PhotoScaleType.CROP.name)
+        val showClockOnPhoto = prefs.getBoolean("show_clock_on_photo", true)
+
         settingsState.value = StandBySettings(
             fontStyle = StandByFontStyle.entries.find { it.name == fontName } ?: StandByFontStyle.DEFAULT_SANS,
             colorPreset = StandByColorPreset.entries.find { it.name == colorName } ?: StandByColorPreset.STANDBY_AMBER,
@@ -161,7 +169,12 @@ class MainActivity : ComponentActivity() {
             autoCloseOnUnplug = prefs.getBoolean("auto_close_unplug", true),
             burnInProtection = prefs.getBoolean("burn_in_protection", true),
             selectedCalendarIds = calIds,
-            showGoogleTasks = prefs.getBoolean("show_google_tasks", true)
+            showGoogleTasks = prefs.getBoolean("show_google_tasks", true),
+            viewMode = StandByViewMode.entries.find { it.name == viewModeName } ?: StandByViewMode.DUAL_SPLIT,
+            photoUris = photoUris,
+            photoIntervalSeconds = photoInterval,
+            photoScaleType = PhotoScaleType.entries.find { it.name == photoScaleName } ?: PhotoScaleType.CROP,
+            showClockOnPhoto = showClockOnPhoto
         )
     }
 
@@ -186,6 +199,11 @@ class MainActivity : ComponentActivity() {
             prefs.remove("selected_calendar_ids")
         }
         prefs.putBoolean("show_google_tasks", s.showGoogleTasks)
+        prefs.putString("view_mode", s.viewMode.name)
+        prefs.putString("photo_uris", s.photoUris.joinToString("\n"))
+        prefs.putInt("photo_interval", s.photoIntervalSeconds)
+        prefs.putString("photo_scale", s.photoScaleType.name)
+        prefs.putBoolean("show_clock_on_photo", s.showClockOnPhoto)
         prefs.apply()
     }
 
@@ -329,6 +347,24 @@ fun StandByRootScreen(
         }
     }
 
+    // Android Photo Picker 런처 (최대 50장)
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(50)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            uris.forEach { uri ->
+                try {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (_: Exception) {}
+            }
+            val uriStrings = uris.map { it.toString() }
+            onUpdateSettings(settings.copy(photoUris = uriStrings))
+        }
+    }
+
     LaunchedEffect(Unit) {
         googleSignInClient.silentSignIn().addOnSuccessListener { account ->
             if (account.account != null) {
@@ -345,8 +381,9 @@ fun StandByRootScreen(
         }
     }
 
-    val leftPagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
-    val rightPageCount = if (settings.showGoogleTasks) 3 else 1
+    val leftPagerState = rememberPagerState(initialPage = 0, pageCount = { 4 })
+    val baseRightCount = if (settings.showGoogleTasks) 3 else 1
+    val rightPageCount = baseRightCount + 1
     val rightPagerState = rememberPagerState(initialPage = 0, pageCount = { rightPageCount })
 
     // 시계/상태 영역 컴포저블
@@ -378,11 +415,26 @@ fun StandByRootScreen(
                         events = calendarEvents,
                         settings = settings
                     )
+                    3 -> PhotoFrameWidget(
+                        photoUris = settings.photoUris,
+                        intervalSeconds = settings.photoIntervalSeconds,
+                        scaleType = settings.photoScaleType,
+                        showClock = settings.showClockOnPhoto,
+                        currentTimeMillis = currentTimeMillis,
+                        settings = settings,
+                        isFullScreen = false,
+                        onOpenPhotoPicker = {
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        onOpenSettings = { showSettingsModal = true }
+                    )
                 }
             }
 
             VerticalPageIndicator(
-                pageCount = 3,
+                pageCount = 4,
                 currentPage = leftPagerState.currentPage,
                 activeColor = settings.activePrimaryColor,
                 modifier = Modifier
@@ -399,74 +451,93 @@ fun StandByRootScreen(
                 state = rightPagerState,
                 modifier = Modifier.fillMaxSize()
             ) { page ->
-                when (page) {
-                    0 -> RightGoogleCalendarPage(
-                        events = calendarEvents,
-                        hasPermission = hasCalendarPermission,
+                if (page == rightPageCount - 1) {
+                    // 마지막 페이지는 항상 사진 액자 위젯
+                    PhotoFrameWidget(
+                        photoUris = settings.photoUris,
+                        intervalSeconds = settings.photoIntervalSeconds,
+                        scaleType = settings.photoScaleType,
+                        showClock = settings.showClockOnPhoto,
+                        currentTimeMillis = currentTimeMillis,
                         settings = settings,
-                        isSyncing = isSyncing,
-                        reserveTopEndSpace = !isPortrait,
-                        onRequestPermission = {
-                            calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
+                        isFullScreen = false,
+                        onOpenPhotoPicker = {
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
                         },
-                        onOpenCalendarPicker = {
-                            showCalendarPickerModal = true
-                        },
-                        onRefresh = { refreshAllData() }
+                        onOpenSettings = { showSettingsModal = true }
                     )
-                    1 -> RightGoogleTasksPage(
-                        tasks = googleTasks,
-                        googleAccount = googleAccount,
-                        errorMessage = tasksError,
-                        settings = settings,
-                        reserveTopEndSpace = !isPortrait,
-                        onConnectGoogleTasks = {
-                            googleSignInLauncher.launch(googleSignInClient.signInIntent)
-                        },
-                        onHideTasksPanel = {
-                            onUpdateSettings(settings.copy(showGoogleTasks = false))
-                        },
-                        onErrorBannerClick = {
-                            val consent = pendingConsentIntent
-                            if (consent != null) {
-                                consentLauncher.launch(consent)
-                            } else {
-                                tasksError = null
-                                refreshAllData()
-                            }
-                        },
-                        onToggleTask = { task ->
-                            val acct = googleAccount ?: return@RightGoogleTasksPage
-                            val previousTasks = googleTasks
-                            scope.launch {
-                                // 1. 완료 체크 시 화면 목록에서 즉시 숨김 처리
-                                googleTasks = previousTasks.filter { it.id != task.id }
-                                tasksError = null
-
-                                // 2. Google Tasks API 완료 처리 호출
-                                val result = repository.toggleGoogleTaskStatus(acct, task)
-                                result.onSuccess {
+                } else {
+                    when (page) {
+                        0 -> RightGoogleCalendarPage(
+                            events = calendarEvents,
+                            hasPermission = hasCalendarPermission,
+                            settings = settings,
+                            isSyncing = isSyncing,
+                            reserveTopEndSpace = !isPortrait,
+                            onRequestPermission = {
+                                calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
+                            },
+                            onOpenCalendarPicker = {
+                                showCalendarPickerModal = true
+                            },
+                            onRefresh = { refreshAllData() }
+                        )
+                        1 -> RightGoogleTasksPage(
+                            tasks = googleTasks,
+                            googleAccount = googleAccount,
+                            errorMessage = tasksError,
+                            settings = settings,
+                            reserveTopEndSpace = !isPortrait,
+                            onConnectGoogleTasks = {
+                                googleSignInLauncher.launch(googleSignInClient.signInIntent)
+                            },
+                            onHideTasksPanel = {
+                                onUpdateSettings(settings.copy(showGoogleTasks = false))
+                            },
+                            onErrorBannerClick = {
+                                val consent = pendingConsentIntent
+                                if (consent != null) {
+                                    consentLauncher.launch(consent)
+                                } else {
+                                    tasksError = null
                                     refreshAllData()
-                                }.onFailure { err ->
-                                    // 3. 실패 시 원래 목록으로 즉시 복구하고 오류 배너 표시
-                                    googleTasks = previousTasks
-                                    if (err is UserRecoverableAuthException && err.intent != null) {
-                                        pendingConsentIntent = err.intent
-                                        tasksError = "권한 승인이 필요합니다. 이 알림을 터치해 Google Tasks 권한을 허용해 주세요."
-                                    } else {
-                                        tasksError = "할 일 완료 처리 실패(원래 상태로 복구됨): ${err.localizedMessage ?: "네트워크 오류"}"
+                                }
+                            },
+                            onToggleTask = { task ->
+                                val acct = googleAccount ?: return@RightGoogleTasksPage
+                                val previousTasks = googleTasks
+                                scope.launch {
+                                    // 1. 완료 체크 시 화면 목록에서 즉시 숨김 처리
+                                    googleTasks = previousTasks.filter { it.id != task.id }
+                                    tasksError = null
+
+                                    // 2. Google Tasks API 완료 처리 호출
+                                    val result = repository.toggleGoogleTaskStatus(acct, task)
+                                    result.onSuccess {
+                                        refreshAllData()
+                                    }.onFailure { err ->
+                                        // 3. 실패 시 원래 목록으로 즉시 복구하고 오류 배너 표시
+                                        googleTasks = previousTasks
+                                        if (err is UserRecoverableAuthException && err.intent != null) {
+                                            pendingConsentIntent = err.intent
+                                            tasksError = "권한 승인이 필요합니다. 이 알림을 터치해 Google Tasks 권한을 허용해 주세요."
+                                        } else {
+                                            tasksError = "할 일 완료 처리 실패(원래 상태로 복구됨): ${err.localizedMessage ?: "네트워크 오류"}"
+                                        }
                                     }
                                 }
-                            }
-                        },
-                        onRefresh = { refreshAllData() }
-                    )
-                    2 -> RightCombinedSummaryPage(
-                        events = calendarEvents,
-                        tasks = googleTasks,
-                        settings = settings,
-                        reserveTopEndSpace = !isPortrait
-                    )
+                            },
+                            onRefresh = { refreshAllData() }
+                        )
+                        2 -> RightCombinedSummaryPage(
+                            events = calendarEvents,
+                            tasks = googleTasks,
+                            settings = settings,
+                            reserveTopEndSpace = !isPortrait
+                        )
+                    }
                 }
             }
 
@@ -489,12 +560,30 @@ fun StandByRootScreen(
             .background(Color.Black)
             .alpha(settings.nightDimLevel)
             .padding(
-                horizontal = if (isPortrait) 22.dp else 28.dp,
-                vertical = if (isPortrait) 24.dp else 18.dp
+                horizontal = if (settings.viewMode == StandByViewMode.FULL_PHOTO) 0.dp else if (isPortrait) 22.dp else 28.dp,
+                vertical = if (settings.viewMode == StandByViewMode.FULL_PHOTO) 0.dp else if (isPortrait) 24.dp else 18.dp
             )
             .offset { burnInOffset }
     ) {
-        if (isPortrait) {
+        if (settings.viewMode == StandByViewMode.FULL_PHOTO) {
+            // ================= [전체화면 사진 액자 모드] =================
+            PhotoFrameWidget(
+                photoUris = settings.photoUris,
+                intervalSeconds = settings.photoIntervalSeconds,
+                scaleType = settings.photoScaleType,
+                showClock = settings.showClockOnPhoto,
+                currentTimeMillis = currentTimeMillis,
+                settings = settings,
+                isFullScreen = true,
+                onOpenPhotoPicker = {
+                    photoPickerLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                },
+                onOpenSettings = { showSettingsModal = true },
+                modifier = Modifier.fillMaxSize()
+            )
+        } else if (isPortrait) {
             // ================= [세로 모드: 상·하 2분할 레이아웃] =================
             Column(
                 modifier = Modifier.fillMaxSize(),
@@ -589,6 +678,11 @@ fun StandByRootScreen(
                 onOpenCalendarPicker = {
                     showSettingsModal = false
                     showCalendarPickerModal = true
+                },
+                onOpenPhotoPicker = {
+                    photoPickerLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
                 },
                 onDismiss = { showSettingsModal = false }
             )
@@ -1453,6 +1547,7 @@ fun CustomizationDialog(
     isPortrait: Boolean,
     onUpdateSettings: (StandBySettings) -> Unit,
     onOpenCalendarPicker: () -> Unit,
+    onOpenPhotoPicker: () -> Unit,
     onDismiss: () -> Unit
 ) {
     Surface(
@@ -1630,6 +1725,152 @@ fun CustomizationDialog(
                             Switch(
                                 checked = settings.showGoogleTasks,
                                 onCheckedChange = { onUpdateSettings(settings.copy(showGoogleTasks = it)) },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = settings.activePrimaryColor,
+                                    checkedTrackColor = settings.activePrimaryColor.copy(alpha = 0.5f)
+                                )
+                            )
+                        }
+                    }
+                }
+
+                item {
+                    Text("사진 액자 및 슬라이드쇼", color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        // 1. 화면 표시 모드
+                        Column {
+                            Text("화면 표시 모드", color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp)
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                StandByViewMode.entries.forEach { mode ->
+                                    val isSel = (settings.viewMode == mode)
+                                    Surface(
+                                        color = if (isSel) settings.activePrimaryColor.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable { onUpdateSettings(settings.copy(viewMode = mode)) }
+                                    ) {
+                                        Text(
+                                            text = mode.label,
+                                            color = if (isSel) settings.activePrimaryColor else Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+                                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. 앨범 사진 선택 및 관리
+                        Surface(
+                            color = Color.White.copy(alpha = 0.06f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text("액자 사진 앨범", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                    val photoCountText = if (settings.photoUris.isEmpty()) "등록된 사진 없음" else "${settings.photoUris.size}장 등록됨"
+                                    Text(photoCountText, color = settings.activePrimaryColor, fontSize = 12.sp)
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (settings.photoUris.isNotEmpty()) {
+                                        TextButton(onClick = { onUpdateSettings(settings.copy(photoUris = emptyList())) }) {
+                                            Text("비우기", color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp)
+                                        }
+                                    }
+                                    Button(
+                                        onClick = onOpenPhotoPicker,
+                                        colors = ButtonDefaults.buttonColors(containerColor = settings.activePrimaryColor)
+                                    ) {
+                                        Text("사진 선택", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3. 슬라이드쇼 간격 (5초, 10초, 30초, 1분, 수동)
+                        Column {
+                            Text("사진 전환 간격", color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp)
+                            Spacer(modifier = Modifier.height(6.dp))
+                            val intervals = listOf(
+                                5 to "5초",
+                                10 to "10초",
+                                30 to "30초",
+                                60 to "1분",
+                                0 to "수동"
+                            )
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                intervals.forEach { (sec, label) ->
+                                    val isSel = (settings.photoIntervalSeconds == sec)
+                                    Surface(
+                                        color = if (isSel) settings.activePrimaryColor.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable { onUpdateSettings(settings.copy(photoIntervalSeconds = sec)) }
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            color = if (isSel) settings.activePrimaryColor else Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.padding(vertical = 8.dp),
+                                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // 4. 화면 맞춤 방식 (Crop vs Fit)
+                        Column {
+                            Text("화면 맞춤 방식", color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp)
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PhotoScaleType.entries.forEach { scale ->
+                                    val isSel = (settings.photoScaleType == scale)
+                                    Surface(
+                                        color = if (isSel) settings.activePrimaryColor.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable { onUpdateSettings(settings.copy(photoScaleType = scale)) }
+                                    ) {
+                                        Text(
+                                            text = scale.label,
+                                            color = if (isSel) settings.activePrimaryColor else Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp),
+                                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // 5. 사진 위 미니 시계 오버레이 토글
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text("사진 위 시계 표시", color = Color.White, fontSize = 14.sp)
+                                Text("액자 모서리에 시계·날짜 오버레이 표시", color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp)
+                            }
+                            Switch(
+                                checked = settings.showClockOnPhoto,
+                                onCheckedChange = { onUpdateSettings(settings.copy(showClockOnPhoto = it)) },
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = settings.activePrimaryColor,
                                     checkedTrackColor = settings.activePrimaryColor.copy(alpha = 0.5f)

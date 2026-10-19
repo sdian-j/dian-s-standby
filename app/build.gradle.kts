@@ -93,4 +93,7 @@ dependencies {
 
     // Google Sign-In & GoogleAuthUtil for Google Tasks REST API v1 sync
     implementation("com.google.android.gms:play-services-auth:21.2.0")
+
+    // Stage 2: Coil Compose image loading for StandBy photo frame
+    implementation("io.coil-kt:coil-compose:2.7.0")
 }
