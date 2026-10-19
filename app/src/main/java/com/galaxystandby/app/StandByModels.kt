@@ -3,8 +3,18 @@ package com.galaxystandby.app
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 
+data class DeviceCalendarInfo(
+    val id: Long,
+    val displayName: String,
+    val accountName: String,
+    val accountType: String,
+    val color: Int?,
+    val isVisible: Boolean
+)
+
 data class CalendarEventItem(
     val id: Long,
+    val calendarId: Long = 0L,
     val title: String,
     val startTimeMillis: Long,
     val endTimeMillis: Long,
@@ -48,7 +58,9 @@ data class StandBySettings(
     val use24HourFormat: Boolean = false,
     val nightDimLevel: Float = 0.85f,
     val autoCloseOnUnplug: Boolean = true,
-    val burnInProtection: Boolean = true
+    val burnInProtection: Boolean = true,
+    val selectedCalendarIds: Set<Long>? = null,
+    val showGoogleTasks: Boolean = true
 ) {
     val activePrimaryColor: Color
         get() = customHue?.let { Color.hsv(it, 0.78f, 1.0f) } ?: colorPreset.primaryColor
@@ -56,3 +68,4 @@ data class StandBySettings(
     val activeSecondaryColor: Color
         get() = customHue?.let { Color.hsv(it, 0.45f, 0.90f) } ?: colorPreset.secondaryColor
 }
+

@@ -34,8 +34,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -140,6 +142,13 @@ class MainActivity : ComponentActivity() {
         val fontName = prefs.getString("font_style", StandByFontStyle.DEFAULT_SANS.name)
         val colorName = prefs.getString("color_preset", StandByColorPreset.STANDBY_AMBER.name)
         val customHue = if (prefs.contains("custom_hue")) prefs.getFloat("custom_hue", 30f) else null
+        val hasCustomCalSelection = prefs.contains("selected_calendar_ids")
+        val calIds = if (hasCustomCalSelection) {
+            val calIdStrings = prefs.getStringSet("selected_calendar_ids", emptySet()) ?: emptySet()
+            calIdStrings.mapNotNull { it.toLongOrNull() }.toSet()
+        } else {
+            null
+        }
 
         settingsState.value = StandBySettings(
             fontStyle = StandByFontStyle.entries.find { it.name == fontName } ?: StandByFontStyle.DEFAULT_SANS,
@@ -150,7 +159,9 @@ class MainActivity : ComponentActivity() {
             use24HourFormat = prefs.getBoolean("use_24h", false),
             nightDimLevel = prefs.getFloat("night_dim", 0.85f),
             autoCloseOnUnplug = prefs.getBoolean("auto_close_unplug", true),
-            burnInProtection = prefs.getBoolean("burn_in_protection", true)
+            burnInProtection = prefs.getBoolean("burn_in_protection", true),
+            selectedCalendarIds = calIds,
+            showGoogleTasks = prefs.getBoolean("show_google_tasks", true)
         )
     }
 
@@ -169,6 +180,12 @@ class MainActivity : ComponentActivity() {
         prefs.putFloat("night_dim", s.nightDimLevel)
         prefs.putBoolean("auto_close_unplug", s.autoCloseOnUnplug)
         prefs.putBoolean("burn_in_protection", s.burnInProtection)
+        if (s.selectedCalendarIds != null) {
+            prefs.putStringSet("selected_calendar_ids", s.selectedCalendarIds.map { it.toString() }.toSet())
+        } else {
+            prefs.remove("selected_calendar_ids")
+        }
+        prefs.putBoolean("show_google_tasks", s.showGoogleTasks)
         prefs.apply()
     }
 
@@ -242,15 +259,18 @@ fun StandByRootScreen(
     var pendingConsentIntent by remember { mutableStateOf<Intent?>(null) }
     var isSyncing by remember { mutableStateOf(false) }
 
-    // 설정 모달 표시 상태
+    // 설정 모달 및 캘린더 선택 모달 상태
     var showSettingsModal by remember { mutableStateOf(false) }
+    var showCalendarPickerModal by remember { mutableStateOf(false) }
 
     // 데이터 동기화 함수
     fun refreshAllData() {
         scope.launch {
             isSyncing = true
             if (hasCalendarPermission) {
-                calendarEvents = repository.fetchUpcomingCalendarEvents()
+                calendarEvents = repository.fetchUpcomingCalendarEvents(settings.selectedCalendarIds)
+            } else {
+                calendarEvents = emptyList()
             }
             googleAccount?.let { account ->
                 val result = repository.fetchGoogleTasks(account)
@@ -317,10 +337,8 @@ fun StandByRootScreen(
         }
     }
 
-    LaunchedEffect(hasCalendarPermission, googleAccount) {
-        if (!hasCalendarPermission) {
-            calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
-        }
+    // 주기적 동기화 (앱 시작 시 캘린더 권한 강제 팝업 완전 제거, 사용자가 원할 때만 허용)
+    LaunchedEffect(hasCalendarPermission, googleAccount, settings.selectedCalendarIds) {
         while (true) {
             refreshAllData()
             delay(5 * 60 * 1000L)
@@ -328,7 +346,8 @@ fun StandByRootScreen(
     }
 
     val leftPagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
-    val rightPagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
+    val rightPageCount = if (settings.showGoogleTasks) 3 else 1
+    val rightPagerState = rememberPagerState(initialPage = 0, pageCount = { rightPageCount })
 
     // 시계/상태 영역 컴포저블
     val clockAndStatusPane: @Composable (Modifier) -> Unit = { paneModifier ->
@@ -390,6 +409,9 @@ fun StandByRootScreen(
                         onRequestPermission = {
                             calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
                         },
+                        onOpenCalendarPicker = {
+                            showCalendarPickerModal = true
+                        },
                         onRefresh = { refreshAllData() }
                     )
                     1 -> RightGoogleTasksPage(
@@ -400,6 +422,9 @@ fun StandByRootScreen(
                         reserveTopEndSpace = !isPortrait,
                         onConnectGoogleTasks = {
                             googleSignInLauncher.launch(googleSignInClient.signInIntent)
+                        },
+                        onHideTasksPanel = {
+                            onUpdateSettings(settings.copy(showGoogleTasks = false))
                         },
                         onErrorBannerClick = {
                             val consent = pendingConsentIntent
@@ -445,14 +470,16 @@ fun StandByRootScreen(
                 }
             }
 
-            VerticalPageIndicator(
-                pageCount = 3,
-                currentPage = rightPagerState.currentPage,
-                activeColor = settings.activePrimaryColor,
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(end = 2.dp)
-            )
+            if (rightPageCount > 1) {
+                VerticalPageIndicator(
+                    pageCount = rightPageCount,
+                    currentPage = rightPagerState.currentPage,
+                    activeColor = settings.activePrimaryColor,
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 2.dp)
+                )
+            }
         }
     }
 
@@ -559,7 +586,32 @@ fun StandByRootScreen(
                 settings = settings,
                 isPortrait = isPortrait,
                 onUpdateSettings = onUpdateSettings,
+                onOpenCalendarPicker = {
+                    showSettingsModal = false
+                    showCalendarPickerModal = true
+                },
                 onDismiss = { showSettingsModal = false }
+            )
+        }
+
+        // 표시할 캘린더 선택 모달 다이얼로그
+        AnimatedVisibility(
+            visible = showCalendarPickerModal,
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            CalendarSelectionDialog(
+                settings = settings,
+                repository = repository,
+                hasPermission = hasCalendarPermission,
+                isPortrait = isPortrait,
+                onRequestPermission = {
+                    calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
+                },
+                onUpdateSettings = { updated ->
+                    onUpdateSettings(updated)
+                    refreshAllData()
+                },
+                onDismiss = { showCalendarPickerModal = false }
             )
         }
     }
@@ -860,6 +912,7 @@ fun RightGoogleCalendarPage(
     isSyncing: Boolean,
     reserveTopEndSpace: Boolean,
     onRequestPermission: () -> Unit,
+    onOpenCalendarPicker: () -> Unit,
     onRefresh: () -> Unit
 ) {
     Column(
@@ -885,7 +938,7 @@ fun RightGoogleCalendarPage(
                     modifier = Modifier.size(20.dp)
                 )
                 Text(
-                    text = "Google 캘린더 (오늘·내일)",
+                    text = "캘린더 일정 (오늘·내일)",
                     color = settings.activePrimaryColor,
                     fontFamily = settings.fontStyle.fontFamily,
                     fontSize = 19.sp,
@@ -894,12 +947,30 @@ fun RightGoogleCalendarPage(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Text(
-                text = if (isSyncing) "동기화 중..." else "${events.size}건",
-                color = settings.activeSecondaryColor.copy(alpha = 0.7f),
-                fontFamily = settings.fontStyle.fontFamily,
-                fontSize = 13.sp
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = if (isSyncing) "동기화 중..." else "${events.size}건",
+                    color = settings.activeSecondaryColor.copy(alpha = 0.7f),
+                    fontFamily = settings.fontStyle.fontFamily,
+                    fontSize = 13.sp
+                )
+                if (hasPermission) {
+                    IconButton(
+                        onClick = onOpenCalendarPicker,
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.FilterList,
+                            contentDescription = "캘린더 필터",
+                            tint = if (settings.selectedCalendarIds != null) settings.activePrimaryColor else Color.White.copy(alpha = 0.5f),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(12.dp))
@@ -914,18 +985,25 @@ fun RightGoogleCalendarPage(
             ) {
                 Column(modifier = Modifier.padding(18.dp)) {
                     Text(
-                        text = "캘린더 접근 권한이 필요합니다",
-                        color = Color.White,
+                        text = "캘린더 일정을 연동할 수 있습니다",
+                        color = settings.activePrimaryColor,
                         fontFamily = settings.fontStyle.fontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 16.sp
                     )
-                    Spacer(modifier = Modifier.height(4.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "잠금 해제 상태에서 여기를 터치해 권한을 허용하면 갤럭시에 연동된 Google 캘린더 일정을 즉시 불러옵니다.",
-                        color = Color.White.copy(alpha = 0.7f),
+                        text = "여기를 터치해 권한을 허용하면 기기에 등록된 Google·삼성 캘린더 일정을 실시간으로 불러옵니다.",
+                        color = Color.White.copy(alpha = 0.85f),
                         fontFamily = settings.fontStyle.fontFamily,
                         fontSize = 13.sp
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "※ 권한을 허용하지 않아도 시계, 배터리 등 기본 기능은 제한 없이 정상 동작합니다.",
+                        color = Color.White.copy(alpha = 0.45f),
+                        fontFamily = settings.fontStyle.fontFamily,
+                        fontSize = 11.sp
                     )
                 }
             }
@@ -935,20 +1013,35 @@ fun RightGoogleCalendarPage(
                 contentAlignment = Alignment.CenterStart
             ) {
                 Column {
+                    val emptyTitle = when {
+                        settings.selectedCalendarIds == null -> "오늘과 내일 예정된 일정이 없습니다"
+                        settings.selectedCalendarIds.isEmpty() -> "선택된 캘린더가 없어 일정을 표시하지 않습니다"
+                        else -> "선택된 캘린더에 오늘·내일 일정이 없습니다"
+                    }
                     Text(
-                        text = "오늘과 내일 예정된 일정이 없습니다",
+                        text = emptyTitle,
                         color = Color.White.copy(alpha = 0.75f),
                         fontFamily = settings.fontStyle.fontFamily,
-                        fontSize = 18.sp,
+                        fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold
                     )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "위로 스와이프하여 Google Tasks 할 일 목록을 확인하세요.",
-                        color = Color.White.copy(alpha = 0.4f),
-                        fontFamily = settings.fontStyle.fontFamily,
-                        fontSize = 13.sp
-                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    if (settings.selectedCalendarIds != null) {
+                        Text(
+                            text = "표시할 캘린더를 변경하거나 복원하려면 터치하세요.",
+                            color = settings.activePrimaryColor,
+                            fontFamily = settings.fontStyle.fontFamily,
+                            fontSize = 13.sp,
+                            modifier = Modifier.clickable { onOpenCalendarPicker() }
+                        )
+                    } else {
+                        Text(
+                            text = if (settings.showGoogleTasks) "위로 스와이프하여 Google Tasks 할 일 목록을 확인하세요." else "새로운 일정이 등록되면 자동으로 여기에 표시됩니다.",
+                            color = Color.White.copy(alpha = 0.4f),
+                            fontFamily = settings.fontStyle.fontFamily,
+                            fontSize = 13.sp
+                        )
+                    }
                 }
             }
         } else {
@@ -1039,6 +1132,7 @@ fun RightGoogleTasksPage(
     settings: StandBySettings,
     reserveTopEndSpace: Boolean,
     onConnectGoogleTasks: () -> Unit,
+    onHideTasksPanel: () -> Unit,
     onErrorBannerClick: () -> Unit,
     onToggleTask: (GoogleTaskItem) -> Unit,
     onRefresh: () -> Unit
@@ -1077,7 +1171,7 @@ fun RightGoogleTasksPage(
                 )
             }
             Text(
-                text = "${pendingTasks.size}개 남음",
+                text = if (googleAccount == null) "선택 기능" else "${pendingTasks.size}개 남음",
                 color = settings.activeSecondaryColor.copy(alpha = 0.7f),
                 fontFamily = settings.fontStyle.fontFamily,
                 fontSize = 13.sp
@@ -1118,28 +1212,46 @@ fun RightGoogleTasksPage(
         }
 
         if (googleAccount == null) {
-            Surface(
-                color = Color.White.copy(alpha = 0.08f),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onConnectGoogleTasks() }
-            ) {
-                Column(modifier = Modifier.padding(18.dp)) {
-                    Text(
-                        text = "Google 계정 연결하기 (Google Tasks 동기화)",
-                        color = settings.activePrimaryColor,
-                        fontFamily = settings.fontStyle.fontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 16.sp
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "잠금 해제 상태에서 터치하여 Google 계정을 선택하면 미완료 할 일 목록을 불러오고 완료 처리할 수 있습니다.",
-                        color = Color.White.copy(alpha = 0.72f),
-                        fontFamily = settings.fontStyle.fontFamily,
-                        fontSize = 13.sp
-                    )
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Surface(
+                    color = Color.White.copy(alpha = 0.08f),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onConnectGoogleTasks() }
+                ) {
+                    Column(modifier = Modifier.padding(18.dp)) {
+                        Text(
+                            text = "Google 계정 연결하기 (Google Tasks 동기화)",
+                            color = settings.activePrimaryColor,
+                            fontFamily = settings.fontStyle.fontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "잠금 해제 상태에서 터치하여 Google 계정을 선택하면 미완료 할 일 목록을 불러오고 완료 처리할 수 있습니다.",
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontFamily = settings.fontStyle.fontFamily,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    TextButton(onClick = onHideTasksPanel) {
+                        Text(
+                            text = "Google Tasks 패널 숨기기 (캘린더 전용으로 사용)",
+                            color = Color.White.copy(alpha = 0.5f),
+                            fontFamily = settings.fontStyle.fontFamily,
+                            fontSize = 12.sp
+                        )
+                    }
                 }
             }
         } else if (pendingTasks.isEmpty()) {
@@ -1340,6 +1452,7 @@ fun CustomizationDialog(
     settings: StandBySettings,
     isPortrait: Boolean,
     onUpdateSettings: (StandBySettings) -> Unit,
+    onOpenCalendarPicker: () -> Unit,
     onDismiss: () -> Unit
 ) {
     Surface(
@@ -1361,7 +1474,7 @@ fun CustomizationDialog(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "스탠바이 폰트 · 색상 · 화면 설정",
+                    text = "스탠바이 설정",
                     color = Color.White,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold
@@ -1464,6 +1577,69 @@ fun CustomizationDialog(
                 }
 
                 item {
+                    Text("캘린더 및 할 일 연동", color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Surface(
+                            color = Color.White.copy(alpha = 0.06f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onOpenCalendarPicker() }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text(
+                                        text = "표시할 캘린더 선택",
+                                        color = Color.White,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    val countText = when {
+                                        settings.selectedCalendarIds == null -> "모든 캘린더 표시 중 (기본값)"
+                                        settings.selectedCalendarIds.isEmpty() -> "선택된 캘린더 없음 (일정 숨김)"
+                                        else -> "${settings.selectedCalendarIds.size}개 캘린더 선택됨"
+                                    }
+                                    Text(
+                                        text = countText,
+                                        color = settings.activePrimaryColor,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Default.ChevronRight,
+                                    contentDescription = null,
+                                    tint = Color.White.copy(alpha = 0.5f)
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text("Google Tasks 패널 표시", color = Color.White, fontSize = 14.sp)
+                                Text("비활성화 시 캘린더 단독 패널로 작동", color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp)
+                            }
+                            Switch(
+                                checked = settings.showGoogleTasks,
+                                onCheckedChange = { onUpdateSettings(settings.copy(showGoogleTasks = it)) },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = settings.activePrimaryColor,
+                                    checkedTrackColor = settings.activePrimaryColor.copy(alpha = 0.5f)
+                                )
+                            )
+                        }
+                    }
+                }
+
+                item {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Column(modifier = Modifier.fillMaxWidth()) {
                             Text(
@@ -1530,3 +1706,240 @@ fun CustomizationDialog(
         }
     }
 }
+
+@Composable
+fun CalendarSelectionDialog(
+    settings: StandBySettings,
+    repository: GoogleWorkspaceRepository,
+    hasPermission: Boolean,
+    isPortrait: Boolean,
+    onRequestPermission: () -> Unit,
+    onUpdateSettings: (StandBySettings) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var availableCalendars by remember { mutableStateOf<List<DeviceCalendarInfo>>(emptyList()) }
+    var isLoading by remember { mutableStateOf(true) }
+    var currentSelection by remember(settings.selectedCalendarIds) {
+        mutableStateOf<Set<Long>?>(settings.selectedCalendarIds)
+    }
+
+    LaunchedEffect(hasPermission) {
+        if (hasPermission) {
+            isLoading = true
+            availableCalendars = repository.fetchAvailableCalendars()
+            isLoading = false
+        } else {
+            isLoading = false
+        }
+    }
+
+    Surface(
+        color = Color(0xFF141416),
+        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier
+            .fillMaxWidth(if (isPortrait) 0.96f else 0.86f)
+            .fillMaxHeight(0.85f)
+            .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(22.dp))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(20.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "표시할 캘린더 선택",
+                    color = Color.White,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "닫기", tint = Color.White)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            if (!hasPermission) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = "캘린더 접근 권한이 필요합니다",
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "기기에 등록된 캘린더를 확인하려면 권한을 허용해 주세요.",
+                        color = Color.White.copy(alpha = 0.6f),
+                        fontSize = 12.sp
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = onRequestPermission,
+                        colors = ButtonDefaults.buttonColors(containerColor = settings.activePrimaryColor)
+                    ) {
+                        Text("권한 허용하기", color = Color.Black)
+                    }
+                }
+            } else if (isLoading) {
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = settings.activePrimaryColor)
+                }
+            } else if (availableCalendars.isEmpty()) {
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "기기에 등록된 캘린더가 없습니다.",
+                        color = Color.White.copy(alpha = 0.6f),
+                        fontSize = 14.sp
+                    )
+                }
+            } else {
+                val selection = currentSelection
+                val statusText = when {
+                    selection == null -> "모든 캘린더 표시 중 (기본값)"
+                    selection.isEmpty() -> "선택된 캘린더 없음 (일정 숨김)"
+                    else -> "${selection.size}개 선택됨"
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = statusText,
+                        color = settings.activePrimaryColor,
+                        fontSize = 12.sp
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(
+                            onClick = {
+                                currentSelection = availableCalendars.map { it.id }.toSet()
+                            }
+                        ) {
+                            Text("모두 선택", color = Color.White.copy(alpha = 0.8f), fontSize = 12.sp)
+                        }
+                        TextButton(
+                            onClick = {
+                                currentSelection = emptySet()
+                            }
+                        ) {
+                            Text("전체 해제", color = Color.White.copy(alpha = 0.8f), fontSize = 12.sp)
+                        }
+                        if (currentSelection != null) {
+                            TextButton(
+                                onClick = {
+                                    currentSelection = null
+                                }
+                            ) {
+                                Text("기본값", color = settings.activePrimaryColor, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val grouped = availableCalendars.groupBy { it.accountName }
+                    grouped.forEach { (accountName, cals) ->
+                        item {
+                            Text(
+                                text = if (accountName.isBlank()) "기기 로컬" else accountName,
+                                color = Color.White.copy(alpha = 0.5f),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
+                            )
+                        }
+                        items(cals, key = { it.id }) { cal ->
+                            val isChecked = currentSelection?.contains(cal.id) ?: true
+                            Surface(
+                                color = Color.White.copy(alpha = 0.05f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        val currentSet = currentSelection ?: availableCalendars.map { it.id }.toSet()
+                                        currentSelection = if (currentSet.contains(cal.id)) {
+                                            currentSet - cal.id
+                                        } else {
+                                            currentSet + cal.id
+                                        }
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(12.dp)
+                                                .clip(CircleShape)
+                                                .background(cal.color?.let { Color(it) } ?: settings.activePrimaryColor)
+                                        )
+                                        Text(
+                                            text = cal.displayName,
+                                            color = Color.White,
+                                            fontSize = 14.sp
+                                        )
+                                    }
+                                    Checkbox(
+                                        checked = isChecked,
+                                        onCheckedChange = { checked ->
+                                            val currentSet = currentSelection ?: availableCalendars.map { it.id }.toSet()
+                                            currentSelection = if (checked == true) {
+                                                currentSet + cal.id
+                                            } else {
+                                                currentSet - cal.id
+                                            }
+                                        },
+                                        colors = CheckboxDefaults.colors(
+                                            checkedColor = settings.activePrimaryColor,
+                                            checkmarkColor = Color.Black
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                Button(
+                    onClick = {
+                        onUpdateSettings(settings.copy(selectedCalendarIds = currentSelection))
+                        onDismiss()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = settings.activePrimaryColor)
+                ) {
+                    Text("적용", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+

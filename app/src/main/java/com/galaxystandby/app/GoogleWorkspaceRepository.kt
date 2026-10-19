@@ -37,7 +37,75 @@ class GoogleWorkspaceRepository(private val context: Context) {
      * - 종일 일정(ALL_DAY = 1): Android CalendarProvider 규격상 UTC 00:00 기준으로 저장되므로,
      *   UTC 달력 날짜(yyyyMMdd)를 추출해 로컬 기준 오늘·내일 날짜와 정확히 일치하는 종일 일정만 포함
      */
-    suspend fun fetchUpcomingCalendarEvents(): List<CalendarEventItem> = withContext(Dispatchers.IO) {
+    /**
+     * 기기에 등록된 캘린더 목록(Google, 삼성, 디바이스 로컬 등)을 조회합니다.
+     */
+    suspend fun fetchAvailableCalendars(): List<DeviceCalendarInfo> = withContext(Dispatchers.IO) {
+        val calendars = mutableListOf<DeviceCalendarInfo>()
+        val uri = CalendarContract.Calendars.CONTENT_URI
+        val projection = arrayOf(
+            CalendarContract.Calendars._ID,
+            CalendarContract.Calendars.CALENDAR_DISPLAY_NAME,
+            CalendarContract.Calendars.ACCOUNT_NAME,
+            CalendarContract.Calendars.ACCOUNT_TYPE,
+            CalendarContract.Calendars.CALENDAR_COLOR,
+            CalendarContract.Calendars.VISIBLE
+        )
+        val sortOrder = "${CalendarContract.Calendars.ACCOUNT_NAME} ASC, ${CalendarContract.Calendars.CALENDAR_DISPLAY_NAME} ASC"
+
+        try {
+            context.contentResolver.query(
+                uri,
+                projection,
+                null,
+                null,
+                sortOrder
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(CalendarContract.Calendars._ID)
+                val nameIdx = cursor.getColumnIndex(CalendarContract.Calendars.CALENDAR_DISPLAY_NAME)
+                val acctNameIdx = cursor.getColumnIndex(CalendarContract.Calendars.ACCOUNT_NAME)
+                val acctTypeIdx = cursor.getColumnIndex(CalendarContract.Calendars.ACCOUNT_TYPE)
+                val colorIdx = cursor.getColumnIndex(CalendarContract.Calendars.CALENDAR_COLOR)
+                val visIdx = cursor.getColumnIndex(CalendarContract.Calendars.VISIBLE)
+
+                while (cursor.moveToNext()) {
+                    val calId = cursor.getLong(idIdx)
+                    val calName = cursor.getString(nameIdx) ?: "(이름 없음)"
+                    val acctName = cursor.getString(acctNameIdx) ?: ""
+                    val acctType = cursor.getString(acctTypeIdx) ?: ""
+                    val calColor = if (!cursor.isNull(colorIdx)) cursor.getInt(colorIdx) else null
+                    val isVis = cursor.getInt(visIdx) == 1
+
+                    calendars.add(
+                        DeviceCalendarInfo(
+                            id = calId,
+                            displayName = calName,
+                            accountName = acctName,
+                            accountType = acctType,
+                            color = calColor,
+                            isVisible = isVis
+                        )
+                    )
+                }
+            }
+        } catch (e: SecurityException) {
+            // 캘린더 권한 미허용 시 빈 리스트
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        calendars
+    }
+
+    /**
+     * 오늘(00:00:00.000)부터 내일(23:59:59.999)까지의 일정만 조회합니다. (모레 일정 제외)
+     * - selectedCalendarIds가 비어있지 않은 경우 지정된 캘린더 ID의 일정만 필터링합니다.
+     * - 일반 일정(ALL_DAY = 0): 기기 로컬 시간대(KST 등) 기준으로 오늘·내일 범위 및 현재 시각 이후 종료 일정 필터링
+     * - 종일 일정(ALL_DAY = 1): Android CalendarProvider 규격상 UTC 00:00 기준으로 저장되므로,
+     *   UTC 달력 날짜(yyyyMMdd)를 추출해 로컬 기준 오늘·내일 날짜와 정확히 일치하는 종일 일정만 포함
+     */
+    suspend fun fetchUpcomingCalendarEvents(
+        selectedCalendarIds: Set<Long>? = null
+    ): List<CalendarEventItem> = withContext(Dispatchers.IO) {
         val events = mutableListOf<CalendarEventItem>()
         val nowMillis = System.currentTimeMillis()
         val localTz = TimeZone.getDefault()
@@ -81,6 +149,7 @@ class GoogleWorkspaceRepository(private val context: Context) {
 
         val projection = arrayOf(
             CalendarContract.Instances.EVENT_ID,
+            CalendarContract.Instances.CALENDAR_ID,
             CalendarContract.Instances.TITLE,
             CalendarContract.Instances.BEGIN,
             CalendarContract.Instances.END,
@@ -105,6 +174,7 @@ class GoogleWorkspaceRepository(private val context: Context) {
                 sortOrder
             )?.use { cursor ->
                 val idIdx = cursor.getColumnIndex(CalendarContract.Instances.EVENT_ID)
+                val calIdIdx = cursor.getColumnIndex(CalendarContract.Instances.CALENDAR_ID)
                 val titleIdx = cursor.getColumnIndex(CalendarContract.Instances.TITLE)
                 val beginIdx = cursor.getColumnIndex(CalendarContract.Instances.BEGIN)
                 val endIdx = cursor.getColumnIndex(CalendarContract.Instances.END)
@@ -114,6 +184,17 @@ class GoogleWorkspaceRepository(private val context: Context) {
 
                 while (cursor.moveToNext()) {
                     val eventId = cursor.getLong(idIdx)
+                    val calId = cursor.getLong(calIdIdx)
+
+                    // 사용자가 캘린더를 명시적으로 선택/해제한 경우(null이 아님):
+                    // - selectedCalendarIds가 비어있으면(전체 해제): 모든 일정 제외 (0개 표시)
+                    // - selectedCalendarIds가 비어있지 않으면: 선택된 ID에 포함되지 않은 일정 제외
+                    if (selectedCalendarIds != null) {
+                        if (selectedCalendarIds.isEmpty() || calId !in selectedCalendarIds) {
+                            continue
+                        }
+                    }
+
                     val beginMillis = cursor.getLong(beginIdx)
                     val endMillis = cursor.getLong(endIdx)
                     val isAllDay = cursor.getInt(allDayIdx) == 1
@@ -148,6 +229,7 @@ class GoogleWorkspaceRepository(private val context: Context) {
                     events.add(
                         CalendarEventItem(
                             id = eventId,
+                            calendarId = calId,
                             title = cursor.getString(titleIdx)?.ifBlank { "(제목 없음)" } ?: "(제목 없음)",
                             startTimeMillis = normalizedStartMillis,
                             endTimeMillis = endMillis,
