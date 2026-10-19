@@ -32,6 +32,8 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.CheckCircle
@@ -43,6 +45,9 @@ import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.TaskAlt
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -850,14 +855,47 @@ fun LeftBatteryAndAlarmPage(
         Triple(pct, plugLabel, tempTenths / 10.0f)
     }
 
-    val nextAlarmText = remember(currentTimeMillis / 30_000L) {
-        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-        val next = am?.nextAlarmClock
-        if (next != null) {
-            SimpleDateFormat("EEE a h:mm", Locale.KOREA).format(Date(next.triggerTime))
-        } else {
-            "예정된 알람 없음"
+    // 시스템 시계 다음 알람 상태 관리
+    var nextAlarmInfo by remember { mutableStateOf(AlarmHelper.getNextAlarmInfo(context)) }
+
+    // 1. ACTION_NEXT_ALARM_CLOCK_CHANGED 브로드캐스트 수신 시 실시간 갱신
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context?, intent: Intent?) {
+                nextAlarmInfo = AlarmHelper.getNextAlarmInfo(context)
+            }
         }
+        val filter = IntentFilter(AlarmManager.ACTION_NEXT_ALARM_CLOCK_CHANGED)
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            filter,
+            ContextCompat.RECEIVER_EXPORTED
+        )
+        onDispose {
+            try {
+                context.unregisterReceiver(receiver)
+            } catch (_: Exception) {}
+        }
+    }
+
+    // 2. 알람 화면 종료 후 StandBy로 복귀 시(ON_RESUME) 최신 알람 상태 갱신
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                nextAlarmInfo = AlarmHelper.getNextAlarmInfo(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // 3. 1분 주기 갱신
+    LaunchedEffect(currentTimeMillis / 60_000L) {
+        nextAlarmInfo = AlarmHelper.getNextAlarmInfo(context)
     }
 
     Column(
@@ -894,26 +932,72 @@ fun LeftBatteryAndAlarmPage(
 
         Spacer(modifier = Modifier.height(14.dp))
 
+        // 알람 카드: 탭 시 기본 시계 알람 목록 실행, 우측 (+) 버튼으로 새 알람 추가
         Surface(
-            color = Color.White.copy(alpha = 0.06f),
+            color = Color.White.copy(alpha = 0.08f),
             shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth(if (isPortrait) 0.95f else 0.9f)
+            modifier = Modifier
+                .fillMaxWidth(if (isPortrait) 0.95f else 0.9f)
+                .clickable {
+                    AlarmHelper.openAlarmList(context)
+                }
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Text(
-                    text = "다음 알람",
-                    color = Color.White.copy(alpha = 0.5f),
-                    fontFamily = settings.fontStyle.fontFamily,
-                    fontSize = 12.sp
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = nextAlarmText,
-                    color = Color.White,
-                    fontFamily = settings.fontStyle.fontFamily,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Alarm,
+                        contentDescription = "알람",
+                        tint = if (nextAlarmInfo != null) settings.activePrimaryColor else Color.White.copy(alpha = 0.4f),
+                        modifier = Modifier.size(26.dp)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "다음 알람",
+                                color = Color.White.copy(alpha = 0.5f),
+                                fontFamily = settings.fontStyle.fontFamily,
+                                fontSize = 12.sp
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "· 탭하여 목록",
+                                color = Color.White.copy(alpha = 0.35f),
+                                fontFamily = settings.fontStyle.fontFamily,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = nextAlarmInfo?.formattedDisplay ?: "예정된 알람 없음",
+                            color = if (nextAlarmInfo != null) Color.White else Color.White.copy(alpha = 0.6f),
+                            fontFamily = settings.fontStyle.fontFamily,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = { AlarmHelper.openSetAlarm(context) },
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "알람 추가",
+                        tint = settings.activePrimaryColor,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
     }
