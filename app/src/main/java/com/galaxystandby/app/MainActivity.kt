@@ -381,10 +381,19 @@ fun StandByRootScreen(
         }
     }
 
-    val leftPagerState = rememberPagerState(initialPage = 0, pageCount = { 4 })
+    // 무한 순환 스와이프를 위한 가상 페이지 상수 (가상 중앙에서 시작하여 양방향 끝없이 순환)
+    val virtualLoopTotal = 100_000
+
+    val leftActualCount = 4
+    val leftInitialPage = (virtualLoopTotal / 2) - ((virtualLoopTotal / 2) % leftActualCount)
+    val leftPagerState = rememberPagerState(initialPage = leftInitialPage, pageCount = { virtualLoopTotal })
+
     val baseRightCount = if (settings.showGoogleTasks) 3 else 1
-    val rightPageCount = baseRightCount + 1
-    val rightPagerState = rememberPagerState(initialPage = 0, pageCount = { rightPageCount })
+    val rightActualCount = baseRightCount + 1
+    val rightInitialPage = (virtualLoopTotal / 2) - ((virtualLoopTotal / 2) % rightActualCount)
+    val rightPagerState = key(rightActualCount) {
+        rememberPagerState(initialPage = rightInitialPage, pageCount = { virtualLoopTotal })
+    }
 
     // 시계/상태 영역 컴포저블
     val clockAndStatusPane: @Composable (Modifier) -> Unit = { paneModifier ->
@@ -397,7 +406,8 @@ fun StandByRootScreen(
             VerticalPager(
                 state = leftPagerState,
                 modifier = Modifier.fillMaxSize()
-            ) { page ->
+            ) { virtualPage ->
+                val page = ((virtualPage % leftActualCount) + leftActualCount) % leftActualCount
                 when (page) {
                     0 -> LeftClockMainPage(
                         currentTimeMillis = currentTimeMillis,
@@ -433,9 +443,10 @@ fun StandByRootScreen(
                 }
             }
 
+            val currentLeftLogicalPage = ((leftPagerState.currentPage % leftActualCount) + leftActualCount) % leftActualCount
             VerticalPageIndicator(
-                pageCount = 4,
-                currentPage = leftPagerState.currentPage,
+                pageCount = leftActualCount,
+                currentPage = currentLeftLogicalPage,
                 activeColor = settings.activePrimaryColor,
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
@@ -450,8 +461,9 @@ fun StandByRootScreen(
             VerticalPager(
                 state = rightPagerState,
                 modifier = Modifier.fillMaxSize()
-            ) { page ->
-                if (page == rightPageCount - 1) {
+            ) { virtualPage ->
+                val page = ((virtualPage % rightActualCount) + rightActualCount) % rightActualCount
+                if (page == rightActualCount - 1) {
                     // 마지막 페이지는 항상 사진 액자 위젯
                     PhotoFrameWidget(
                         photoUris = settings.photoUris,
@@ -541,10 +553,11 @@ fun StandByRootScreen(
                 }
             }
 
-            if (rightPageCount > 1) {
+            if (rightActualCount > 1) {
+                val currentRightLogicalPage = ((rightPagerState.currentPage % rightActualCount) + rightActualCount) % rightActualCount
                 VerticalPageIndicator(
-                    pageCount = rightPageCount,
-                    currentPage = rightPagerState.currentPage,
+                    pageCount = rightActualCount,
+                    currentPage = currentRightLogicalPage,
                     activeColor = settings.activePrimaryColor,
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
