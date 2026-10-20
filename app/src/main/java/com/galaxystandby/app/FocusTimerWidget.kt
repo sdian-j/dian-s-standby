@@ -154,12 +154,33 @@ fun FocusTimerWidget(
                     onToggleSound = { alertSound = it },
                     onToggleVibrate = { alertVibrate = it },
                     onStart = {
-                        FocusManager.start(
+                        val result = FocusManager.start(
                             context = context,
                             enableDnd = isDndEnabled,
                             alertSound = alertSound,
                             alertVibrate = alertVibrate
                         )
+                        when (result) {
+                            is AlarmScheduleResult.ExactSuccess -> {
+                                // 정밀 알람 예약 성공
+                            }
+                            is AlarmScheduleResult.InexactFallbackSuccess -> {
+                                if (isDndEnabled) {
+                                    Toast.makeText(
+                                        context,
+                                        "정밀 알람 권한이 없어 안전을 위해 방해 금지는 제외하고 일반 타이머로 시작합니다.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                            is AlarmScheduleResult.Failure -> {
+                                Toast.makeText(
+                                    context,
+                                    "⚠️ 백그라운드 알람 예약에 실패했습니다: ${result.reason}",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
                     }
                 )
             }
@@ -170,7 +191,12 @@ fun FocusTimerWidget(
                     focusState = focusState,
                     isPortrait = isPortrait,
                     onPause = { FocusManager.pause(context) },
-                    onResume = { FocusManager.resume(context) },
+                    onResume = {
+                        val result = FocusManager.resume(context)
+                        if (result is AlarmScheduleResult.Failure) {
+                            Toast.makeText(context, "⚠️ 알람 재개 실패: ${result.reason}", Toast.LENGTH_SHORT).show()
+                        }
+                    },
                     onCancel = { FocusManager.cancel(context) }
                 )
             }
@@ -239,7 +265,7 @@ private fun IdleTimerView(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            val presets = listOf(15, 25, 45)
+            val presets = listOf(1, 15, 25, 45)
             presets.forEach { mins ->
                 val isSelected = (focusState.selectedMinutes == mins)
                 Surface(
@@ -429,8 +455,14 @@ private fun ActiveTimerView(
                 letterSpacing = 2.sp
             )
             Spacer(modifier = Modifier.height(4.dp))
+            val statusText = when {
+                !isRunning -> "일시정지됨 (방해 금지 일시 해제)"
+                focusState.alarmScheduleMode == AlarmScheduleMode.FAILED -> "집중 진행 중 · ⚠️ 알람 예약 실패"
+                focusState.alarmScheduleMode == AlarmScheduleMode.INEXACT_FALLBACK && !focusState.isDndActive -> "집중 진행 중 (일반 백그라운드)"
+                else -> "집중 진행 중"
+            }
             Text(
-                text = if (isRunning) "집중 진행 중" else "일시정지됨 (방해 금지 일시 해제)",
+                text = statusText,
                 color = if (isRunning) settings.activePrimaryColor else Color(0xFFFF9F0A),
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium

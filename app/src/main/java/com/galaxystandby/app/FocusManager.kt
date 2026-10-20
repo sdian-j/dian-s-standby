@@ -27,6 +27,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+sealed class AlarmScheduleResult {
+    object ExactSuccess : AlarmScheduleResult()
+    object InexactFallbackSuccess : AlarmScheduleResult()
+    data class Failure(val reason: String, val throwable: Throwable? = null) : AlarmScheduleResult()
+}
+
 /**
  * GalaxyStandBy 집중 모드 및 타이머 관리자
  *
@@ -67,7 +73,9 @@ object FocusManager {
             selectedMinutes = 25,
             totalDurationMs = 25 * 60 * 1000L,
             remainingMs = 25 * 60 * 1000L,
-            isDndActive = false
+            isDndActive = false,
+            alarmScheduleMode = AlarmScheduleMode.NONE,
+            alarmScheduleErrorMessage = null
         )
     }
 
@@ -86,14 +94,14 @@ object FocusManager {
     }
 
     /**
-     * 집중 타이머 시작
+     * 집중 타이머 시작 (알람 예약 결과 반환 및 정확한 알람 미지원 시 DND 자동 활성화 차단)
      */
     fun start(
         context: Context,
         enableDnd: Boolean,
         alertSound: Boolean,
         alertVibrate: Boolean
-    ) {
+    ): AlarmScheduleResult {
         android.util.Log.i("StandByFocus", "FocusManager.start() called with enableDnd=$enableDnd, alertSound=$alertSound, alertVibrate=$alertVibrate")
         dndEnabledOption = enableDnd
         alertSoundOption = alertSound
@@ -103,20 +111,38 @@ object FocusManager {
         totalDurationMs = durMs
         targetEndTimeRealtime = SystemClock.elapsedRealtime() + durMs
 
+        // 1. 백그라운드 알람 예약 먼저 수행하여 정밀/비정밀/실패 상태 판정
+        val scheduleResult = scheduleBackgroundAlarm(context, targetEndTimeRealtime)
+
+        // 2. DND 안전 정책: 정확한 종료 예약(ExactSuccess)이 성공한 경우에만 DND 활성화 허용!
+        // 정확한 알람 권한이 없거나 비정밀 알람(InexactFallback)으로 동작하는 경우에는
+        // 타이머 종료 시점 지연으로 인한 DND 장시간 잔존 위험을 막기 위해 DND 자동 활성화를 원천 차단함.
         var dndActive = false
-        if (enableDnd && isNotificationPolicyAccessGranted(context)) {
+        if (enableDnd && scheduleResult is AlarmScheduleResult.ExactSuccess && isNotificationPolicyAccessGranted(context)) {
             activateDndRule(context)
             dndActive = true
+        } else if (enableDnd && scheduleResult !is AlarmScheduleResult.ExactSuccess) {
+            android.util.Log.w("StandByFocus", "Exact alarm not available. DND auto-activation suppressed for safety.")
+            ensureDndDeactivated(context)
         }
+
+        val scheduleMode = when (scheduleResult) {
+            is AlarmScheduleResult.ExactSuccess -> AlarmScheduleMode.EXACT
+            is AlarmScheduleResult.InexactFallbackSuccess -> AlarmScheduleMode.INEXACT_FALLBACK
+            is AlarmScheduleResult.Failure -> AlarmScheduleMode.FAILED
+        }
+        val errorMsg = (scheduleResult as? AlarmScheduleResult.Failure)?.reason
 
         _state.value = _state.value.copy(
             status = FocusTimerStatus.RUNNING,
             remainingMs = durMs,
-            isDndActive = dndActive
+            isDndActive = dndActive,
+            alarmScheduleMode = scheduleMode,
+            alarmScheduleErrorMessage = errorMsg
         )
 
-        scheduleBackgroundAlarm(context, targetEndTimeRealtime)
         startTickerLoop(context)
+        return scheduleResult
     }
 
     /**
@@ -142,26 +168,39 @@ object FocusManager {
     }
 
     /**
-     * 집중 타이머 재개
+     * 집중 타이머 재개 (알람 예약 결과 반환 및 정확한 알람 미지원 시 DND 자동 활성화 차단)
      */
-    fun resume(context: Context) {
-        if (_state.value.status != FocusTimerStatus.PAUSED) return
+    fun resume(context: Context): AlarmScheduleResult {
+        if (_state.value.status != FocusTimerStatus.PAUSED) return AlarmScheduleResult.ExactSuccess
         targetEndTimeRealtime = SystemClock.elapsedRealtime() + savedRemainingMs
 
+        val scheduleResult = scheduleBackgroundAlarm(context, targetEndTimeRealtime)
+
         var dndActive = false
-        if (dndEnabledOption && isNotificationPolicyAccessGranted(context)) {
+        if (dndEnabledOption && scheduleResult is AlarmScheduleResult.ExactSuccess && isNotificationPolicyAccessGranted(context)) {
             activateDndRule(context)
             dndActive = true
+        } else {
+            ensureDndDeactivated(context)
         }
+
+        val scheduleMode = when (scheduleResult) {
+            is AlarmScheduleResult.ExactSuccess -> AlarmScheduleMode.EXACT
+            is AlarmScheduleResult.InexactFallbackSuccess -> AlarmScheduleMode.INEXACT_FALLBACK
+            is AlarmScheduleResult.Failure -> AlarmScheduleMode.FAILED
+        }
+        val errorMsg = (scheduleResult as? AlarmScheduleResult.Failure)?.reason
 
         _state.value = _state.value.copy(
             status = FocusTimerStatus.RUNNING,
             remainingMs = savedRemainingMs,
-            isDndActive = dndActive
+            isDndActive = dndActive,
+            alarmScheduleMode = scheduleMode,
+            alarmScheduleErrorMessage = errorMsg
         )
 
-        scheduleBackgroundAlarm(context, targetEndTimeRealtime)
         startTickerLoop(context)
+        return scheduleResult
     }
 
     /**
@@ -175,7 +214,9 @@ object FocusManager {
         _state.value = _state.value.copy(
             status = FocusTimerStatus.IDLE,
             remainingMs = _state.value.totalDurationMs,
-            isDndActive = false
+            isDndActive = false,
+            alarmScheduleMode = AlarmScheduleMode.NONE,
+            alarmScheduleErrorMessage = null
         )
     }
 
@@ -187,7 +228,9 @@ object FocusManager {
         _state.value = _state.value.copy(
             status = FocusTimerStatus.IDLE,
             remainingMs = _state.value.totalDurationMs,
-            isDndActive = false
+            isDndActive = false,
+            alarmScheduleMode = AlarmScheduleMode.NONE,
+            alarmScheduleErrorMessage = null
         )
     }
 
@@ -290,27 +333,80 @@ object FocusManager {
     }
 
     /**
-     * AlarmManager 백그라운드 완료 예약
+     * Android 12+ (API 31+) 시스템의 정확한 알람 예약 권한 보유 여부 확인
      */
-    private fun scheduleBackgroundAlarm(context: Context, triggerAtRealtime: Long) {
-        try {
-            val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-            val intent = Intent(context, FocusTimerReceiver::class.java).apply {
-                action = FocusTimerReceiver.ACTION_FOCUS_TIMER_FINISHED
+    fun canScheduleExactAlarms(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
+            return try {
+                am.canScheduleExactAlarms()
+            } catch (e: Exception) {
+                android.util.Log.w("StandByFocus", "Error checking canScheduleExactAlarms", e)
+                false
             }
-            val pi = PendingIntent.getBroadcast(
-                context,
-                FocusTimerReceiver.NOTIFICATION_ID,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
+        }
+        return true
+    }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtRealtime, pi)
-            } else {
-                am.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtRealtime, pi)
+    /**
+     * AlarmManager 백그라운드 완료 예약 (결과 반환 및 3중 안전 가드레일)
+     * - 정확한 알람 가능: setExactAndAllowWhileIdle
+     * - 불가 시: setAndAllowWhileIdle 비정밀 Doze 기상 알람으로 안전 폴백
+     * - 예외 은폐 제거: 실패 원인을 상세 로깅 및 Failure 반환
+     */
+    private fun scheduleBackgroundAlarm(context: Context, triggerAtRealtime: Long): AlarmScheduleResult {
+        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+        if (am == null) {
+            android.util.Log.e("StandByFocus", "AlarmManager service unavailable")
+            return AlarmScheduleResult.Failure("AlarmManager 서비스를 사용할 수 없습니다.")
+        }
+
+        val intent = Intent(context, FocusTimerReceiver::class.java).apply {
+            action = FocusTimerReceiver.ACTION_FOCUS_TIMER_FINISHED
+        }
+        val pi = PendingIntent.getBroadcast(
+            context,
+            FocusTimerReceiver.NOTIFICATION_ID,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val canExact = canScheduleExactAlarms(context)
+        android.util.Log.i("StandByFocus", "scheduleBackgroundAlarm: canExact=$canExact, triggerAtRealtime=$triggerAtRealtime")
+
+        if (canExact) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtRealtime, pi)
+                } else {
+                    am.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtRealtime, pi)
+                }
+                android.util.Log.i("StandByFocus", "Exact alarm scheduled successfully via setExactAndAllowWhileIdle")
+                return AlarmScheduleResult.ExactSuccess
+            } catch (e: SecurityException) {
+                android.util.Log.w("StandByFocus", "SecurityException on setExactAndAllowWhileIdle: ${e.message}. Falling back to inexact alarm.", e)
+            } catch (e: Exception) {
+                android.util.Log.e("StandByFocus", "Unexpected exception on setExactAndAllowWhileIdle", e)
+                return AlarmScheduleResult.Failure("정확한 알람 예약 중 오류 발생: ${e.message}", e)
             }
-        } catch (_: Exception) {}
+        } else {
+            android.util.Log.w("StandByFocus", "canScheduleExactAlarms() returned false. Falling back to setAndAllowWhileIdle.")
+        }
+
+        // Exact alarm 권한이 없거나 SecurityException 발생 시: setAndAllowWhileIdle(비정밀 Doze 기상 알람)으로 안전 폴백
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtRealtime, pi)
+                android.util.Log.i("StandByFocus", "Inexact fallback alarm scheduled successfully via setAndAllowWhileIdle")
+                AlarmScheduleResult.InexactFallbackSuccess
+            } else {
+                am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtRealtime, pi)
+                AlarmScheduleResult.InexactFallbackSuccess
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("StandByFocus", "Failed to schedule even inexact fallback alarm", e)
+            AlarmScheduleResult.Failure("백그라운드 알람 예약 실패: ${e.message}", e)
+        }
     }
 
     private fun cancelBackgroundAlarm(context: Context) {
@@ -326,7 +422,10 @@ object FocusManager {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             am.cancel(pi)
-        } catch (_: Exception) {}
+            android.util.Log.i("StandByFocus", "Background alarm canceled successfully")
+        } catch (e: Exception) {
+            android.util.Log.w("StandByFocus", "Exception while canceling background alarm", e)
+        }
     }
 
     // =========================================================================
