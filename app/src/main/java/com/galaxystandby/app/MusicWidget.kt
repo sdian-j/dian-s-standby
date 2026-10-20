@@ -642,7 +642,7 @@ private fun MusicAppChooserDialog(
                         Icon(
                             imageVector = Icons.Default.MusicNote,
                             contentDescription = null,
-                            tint = Color(0xFFFF9F0A),
+                            tint = Color(0xFF30D158),
                             modifier = Modifier.size(20.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
@@ -773,7 +773,7 @@ private fun MusicAppGrid(
  * 통일 규격 음악 앱 버튼
  *
  * 고정 높이 46dp, weight(1f)로 동일 너비를 보장하며,
- * 긴 텍스트는 1줄로 유지하고 말줄임(Ellipsis) 처리합니다.
+ * 상태별 명확한 시각 위계(현재 선택: 초록색 '✓ 선택됨', 설치됨: 중립 회색 '열기', 미설치: 비활성 회색 '미설치')를 제공합니다.
  */
 @Composable
 private fun MusicAppButton(
@@ -783,13 +783,15 @@ private fun MusicAppButton(
     modifier: Modifier = Modifier
 ) {
     val isInstalled = app.isInstalled
+    val selectedGreen = Color(0xFF30D158)
+
     val containerColor = when {
-        isSelected -> Color(0xFFFF9F0A).copy(alpha = 0.16f)
-        isInstalled -> Color.White.copy(alpha = 0.08f)
+        isSelected -> selectedGreen.copy(alpha = 0.16f)
+        isInstalled -> Color.White.copy(alpha = 0.07f)
         else -> Color.White.copy(alpha = 0.03f)
     }
     val borderColor = when {
-        isSelected -> Color(0xFFFF9F0A).copy(alpha = 0.65f)
+        isSelected -> selectedGreen.copy(alpha = 0.85f)
         isInstalled -> Color.White.copy(alpha = 0.14f)
         else -> Color.White.copy(alpha = 0.04f)
     }
@@ -797,7 +799,7 @@ private fun MusicAppButton(
     Surface(
         color = containerColor,
         shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, borderColor),
+        border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, borderColor),
         modifier = modifier
             .height(46.dp)
             .clickable(enabled = isInstalled) { onClick() }
@@ -813,7 +815,7 @@ private fun MusicAppButton(
             Text(
                 text = app.name,
                 color = when {
-                    isSelected -> Color(0xFFFF9F0A)
+                    isSelected -> selectedGreen
                     isInstalled -> Color.White
                     else -> Color.White.copy(alpha = 0.35f)
                 },
@@ -826,26 +828,33 @@ private fun MusicAppButton(
 
             Spacer(modifier = Modifier.width(6.dp))
 
-            // 상태 배지 (선택됨 / 실행 / 미설치)
+            // 상태 배지 (✓ 선택됨 / 열기 / 미설치)
             val statusText = when {
-                isSelected -> "선택됨"
-                isInstalled -> "실행"
+                isSelected -> "✓ 선택됨"
+                isInstalled -> "열기"
                 else -> "미설치"
             }
             val statusColor = when {
-                isSelected -> Color(0xFFFF9F0A)
-                isInstalled -> Color(0xFF30D158)
-                else -> Color.White.copy(alpha = 0.3f)
+                isSelected -> selectedGreen
+                isInstalled -> Color.White.copy(alpha = 0.70f)
+                else -> Color.White.copy(alpha = 0.30f)
             }
+            val statusBgColor = when {
+                isSelected -> selectedGreen.copy(alpha = 0.22f)
+                isInstalled -> Color.White.copy(alpha = 0.10f)
+                else -> Color.White.copy(alpha = 0.04f)
+            }
+
             Surface(
-                color = statusColor.copy(alpha = 0.15f),
-                shape = RoundedCornerShape(6.dp)
+                color = statusBgColor,
+                shape = RoundedCornerShape(6.dp),
+                border = if (isSelected) BorderStroke(1.dp, selectedGreen.copy(alpha = 0.5f)) else null
             ) {
                 Text(
                     text = statusText,
                     color = statusColor,
                     fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                 )
             }
