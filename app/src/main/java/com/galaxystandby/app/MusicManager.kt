@@ -32,7 +32,9 @@ data class MediaPlaybackState(
     val positionMs: Long = 0L,
     val canSkipNext: Boolean = true,
     val canSkipPrevious: Boolean = true,
-    val canPlayPause: Boolean = true
+    val canPlayPause: Boolean = true,
+    val selectedPackageName: String = "",
+    val selectedAppName: String = ""
 )
 
 /**
@@ -56,6 +58,10 @@ object MusicManager {
     private var appContext: Context? = null
     private var currentController: MediaController? = null
     private var listenerService: StandByNotificationListener? = null
+
+    // 사용자가 명시적으로 선택한 선호 음악 앱 패키지 및 명칭
+    private var preferredPackageName: String? = null
+    private var preferredAppName: String? = null
 
     private val _playbackState = MutableStateFlow(MediaPlaybackState())
     val playbackState: StateFlow<MediaPlaybackState> = _playbackState.asStateFlow()
@@ -83,8 +89,35 @@ object MusicManager {
 
     fun init(context: Context) {
         appContext = context.applicationContext
+        try {
+            val prefs = context.getSharedPreferences("galaxy_standby_prefs", Context.MODE_PRIVATE)
+            preferredPackageName = prefs.getString("music_preferred_package", null)
+            preferredAppName = prefs.getString("music_preferred_app_name", null)
+            if (preferredPackageName != null && preferredAppName == null) {
+                preferredAppName = getAppNameForPackage(preferredPackageName!!)
+            }
+        } catch (_: Exception) {}
         refreshActiveSessions()
     }
+
+    fun setPreferredApp(packageName: String, appName: String? = null) {
+        preferredPackageName = packageName
+        preferredAppName = appName ?: getAppNameForPackage(packageName)
+
+        appContext?.let { ctx ->
+            try {
+                ctx.getSharedPreferences("galaxy_standby_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("music_preferred_package", packageName)
+                    .putString("music_preferred_app_name", preferredAppName)
+                    .apply()
+            } catch (_: Exception) {}
+        }
+        refreshActiveSessions()
+    }
+
+    fun getPreferredPackage(): String? = preferredPackageName
+    fun getPreferredAppName(): String? = preferredAppName
 
     fun notifyListenerConnected(service: StandByNotificationListener) {
         listenerService = service
@@ -96,7 +129,11 @@ object MusicManager {
     fun notifyListenerDisconnected() {
         listenerService = null
         detachCurrentController()
-        _playbackState.value = MediaPlaybackState()
+        _playbackState.value = MediaPlaybackState(
+            hasActiveSession = false,
+            selectedPackageName = preferredPackageName ?: "",
+            selectedAppName = preferredAppName ?: ""
+        )
     }
 
     private fun registerSessionsListener() {
@@ -114,7 +151,11 @@ object MusicManager {
     fun refreshActiveSessions() {
         val context = appContext ?: return
         if (!isNotificationListenerGranted(context)) {
-            _playbackState.value = MediaPlaybackState()
+            _playbackState.value = MediaPlaybackState(
+                hasActiveSession = false,
+                selectedPackageName = preferredPackageName ?: "",
+                selectedAppName = preferredAppName ?: ""
+            )
             return
         }
 
@@ -124,10 +165,22 @@ object MusicManager {
             val controllers = msm.getActiveSessions(comp)
             pickBestController(controllers)
         } catch (_: Exception) {
-            _playbackState.value = MediaPlaybackState()
+            _playbackState.value = MediaPlaybackState(
+                hasActiveSession = false,
+                selectedPackageName = preferredPackageName ?: "",
+                selectedAppName = preferredAppName ?: ""
+            )
         }
     }
 
+    /**
+     * 미디어 세션 선택 원칙 구현:
+     * 1. 사용자가 명시적으로 선택한 앱(preferredPackageName)에 활성 세션이 있는 경우 최우선 선택
+     * 2. 선택된 앱이 없거나 세션이 없지만, 다른 앱에서 현재 실제로 재생(STATE_PLAYING) 중인 세션이 있는 경우 선택
+     * 3. 선택된 앱도 없고 실제로 재생 중인 앱도 없는 경우: 일시정지 상태 세션 또는 첫 번째 유효 세션 선택
+     * 4. 사용자가 특정 앱을 명시적으로 선택했으나 해당 앱의 세션이 아직 없고 다른 앱도 재생 중이 아니라면,
+     *    엉뚱한 이전 앱 세션을 물고 있지 않고 '활성 세션 없음'으로 처리하여 명확한 시작 안내 제공
+     */
     private fun pickBestController(controllers: List<MediaController>?) {
         val validControllers = controllers?.filter {
             // 통화/시스템 세션 제외
@@ -135,20 +188,36 @@ object MusicManager {
             it.packageName != "android"
         } ?: emptyList()
 
-        if (validControllers.isEmpty()) {
-            detachCurrentController()
-            _playbackState.value = MediaPlaybackState()
-            return
+        val preferredPkg = preferredPackageName
+        val preferredController = if (preferredPkg != null) {
+            validControllers.firstOrNull { it.packageName == preferredPkg }
+        } else null
+
+        val playingController = validControllers.firstOrNull {
+            it.playbackState?.state == PlaybackState.STATE_PLAYING
         }
 
-        // 1순위: 현재 재생(PLAYING) 중인 세션
-        // 2순위: 일시정지(PAUSED) 상태인 세션
-        // 3순위: 목록 첫 번째 세션
-        val best = validControllers.firstOrNull {
-            it.playbackState?.state == PlaybackState.STATE_PLAYING
-        } ?: validControllers.firstOrNull {
-            it.playbackState?.state == PlaybackState.STATE_PAUSED
-        } ?: validControllers.first()
+        val best = when {
+            // 1순위: 사용자가 선택한 앱의 세션이 존재하면 최우선
+            preferredController != null -> preferredController
+            // 2순위: 사용자가 다른 앱을 폰에서 직접 틀어서 실제 재생 중인 경우
+            playingController != null -> playingController
+            // 3순위: 사용자가 특정 앱을 선택했는데 아직 세션이 없고 다른 앱도 재생 중이 아닌 경우 -> 엉뚱한 세션 배제
+            preferredPkg != null -> null
+            // 4순위: 선택된 앱이 없을 때 일시정지 세션 또는 첫 번째 세션
+            else -> validControllers.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PAUSED }
+                ?: validControllers.firstOrNull()
+        }
+
+        if (best == null) {
+            detachCurrentController()
+            _playbackState.value = MediaPlaybackState(
+                hasActiveSession = false,
+                selectedPackageName = preferredPkg ?: "",
+                selectedAppName = preferredAppName ?: (if (preferredPkg != null) getAppNameForPackage(preferredPkg) else "")
+            )
+            return
+        }
 
         if (currentController?.sessionToken != best.sessionToken) {
             detachCurrentController()
@@ -172,7 +241,11 @@ object MusicManager {
 
     private fun updateFromController(controller: MediaController?) {
         if (controller == null) {
-            _playbackState.value = MediaPlaybackState()
+            _playbackState.value = MediaPlaybackState(
+                hasActiveSession = false,
+                selectedPackageName = preferredPackageName ?: "",
+                selectedAppName = preferredAppName ?: ""
+            )
             return
         }
 
@@ -216,7 +289,9 @@ object MusicManager {
             positionMs = position,
             canSkipNext = canSkipNext,
             canSkipPrevious = canSkipPrev,
-            canPlayPause = true
+            canPlayPause = true,
+            selectedPackageName = preferredPackageName ?: controller.packageName,
+            selectedAppName = preferredAppName ?: appName
         )
     }
 
@@ -231,7 +306,7 @@ object MusicManager {
                 "com.spotify.music" -> "Spotify"
                 "com.google.android.apps.youtube.music" -> "YouTube Music"
                 "com.iloen.melon" -> "Melon"
-                "com.ktmusic.geniemusic" -> "Genie Music"
+                "com.ktmusic.geniemusic" -> "지니뮤직"
                 else -> packageName
             }
         }
@@ -307,6 +382,7 @@ object MusicManager {
     // ==================== 음악 앱 실행 및 지원 목록 ====================
 
     fun launchMusicApp(context: Context, packageName: String): Boolean {
+        setPreferredApp(packageName)
         return try {
             val intent = context.packageManager.getLaunchIntentForPackage(packageName)
             if (intent != null) {

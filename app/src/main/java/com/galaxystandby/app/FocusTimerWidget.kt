@@ -308,7 +308,7 @@ private fun IdleTimerView(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "방해 금지 (DND)",
+                        text = "방해 금지",
                         color = if (isDndEnabled) Color.White else Color.White.copy(alpha = 0.6f),
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium
@@ -430,7 +430,7 @@ private fun ActiveTimerView(
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = if (isRunning) "집중 진행 중" else "일시정지됨 (DND 해제됨)",
+                text = if (isRunning) "집중 진행 중" else "일시정지됨 (방해 금지 일시 해제)",
                 color = if (isRunning) settings.activePrimaryColor else Color(0xFFFF9F0A),
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium
