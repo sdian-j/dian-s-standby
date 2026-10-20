@@ -100,6 +100,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         MusicManager.init(applicationContext)
+        FocusManager.initAndSanitize(applicationContext)
         repository = GoogleWorkspaceRepository(applicationContext)
         loadSavedSettings()
 
@@ -163,6 +164,10 @@ class MainActivity : ComponentActivity() {
         }
 
         val showMusicWidget = prefs.getBoolean("show_music_widget", true)
+        val showFocusTimer = prefs.getBoolean("show_focus_timer", true)
+        val focusAlertSound = prefs.getBoolean("focus_alert_sound", true)
+        val focusAlertVibrate = prefs.getBoolean("focus_alert_vibrate", true)
+        val focusEnableDnd = prefs.getBoolean("focus_enable_dnd", false)
         val viewModeName = prefs.getString("view_mode", StandByViewMode.DUAL_SPLIT.name)
         val photoUrisRaw = prefs.getString("photo_uris", "") ?: ""
         val photoUris = if (photoUrisRaw.isNotBlank()) photoUrisRaw.split("\n").filter { it.isNotBlank() } else emptyList()
@@ -183,6 +188,10 @@ class MainActivity : ComponentActivity() {
             selectedCalendarIds = calIds,
             showGoogleTasks = prefs.getBoolean("show_google_tasks", true),
             showMusicWidget = showMusicWidget,
+            showFocusTimer = showFocusTimer,
+            focusAlertSound = focusAlertSound,
+            focusAlertVibrate = focusAlertVibrate,
+            focusEnableDnd = focusEnableDnd,
             viewMode = StandByViewMode.entries.find { it.name == viewModeName } ?: StandByViewMode.DUAL_SPLIT,
             photoUris = photoUris,
             photoIntervalSeconds = photoInterval,
@@ -213,6 +222,10 @@ class MainActivity : ComponentActivity() {
         }
         prefs.putBoolean("show_google_tasks", s.showGoogleTasks)
         prefs.putBoolean("show_music_widget", s.showMusicWidget)
+        prefs.putBoolean("show_focus_timer", s.showFocusTimer)
+        prefs.putBoolean("focus_alert_sound", s.focusAlertSound)
+        prefs.putBoolean("focus_alert_vibrate", s.focusAlertVibrate)
+        prefs.putBoolean("focus_enable_dnd", s.focusEnableDnd)
         prefs.putString("view_mode", s.viewMode.name)
         prefs.putString("photo_uris", s.photoUris.joinToString("\n"))
         prefs.putInt("photo_interval", s.photoIntervalSeconds)
@@ -223,6 +236,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        try {
+            FocusManager.ensureDndDeactivated(applicationContext)
+        } catch (_: Exception) {}
         try {
             unregisterReceiver(powerDisconnectReceiver)
         } catch (_: Exception) {}
@@ -398,9 +414,12 @@ fun StandByRootScreen(
     // 무한 순환 스와이프를 위한 가상 페이지 상수 (가상 중앙에서 시작하여 양방향 끝없이 순환)
     val virtualLoopTotal = 100_000
 
-    val leftActualCount = 4
+    val focusCount = if (settings.showFocusTimer) 1 else 0
+    val leftActualCount = 3 + focusCount + 1
     val leftInitialPage = (virtualLoopTotal / 2) - ((virtualLoopTotal / 2) % leftActualCount)
-    val leftPagerState = rememberPagerState(initialPage = leftInitialPage, pageCount = { virtualLoopTotal })
+    val leftPagerState = key(leftActualCount) {
+        rememberPagerState(initialPage = leftInitialPage, pageCount = { virtualLoopTotal })
+    }
 
     val baseRightCount = if (settings.showGoogleTasks) 3 else 1
     val musicCount = if (settings.showMusicWidget) 1 else 0
@@ -423,24 +442,9 @@ fun StandByRootScreen(
                 modifier = Modifier.fillMaxSize()
             ) { virtualPage ->
                 val page = ((virtualPage % leftActualCount) + leftActualCount) % leftActualCount
-                when (page) {
-                    0 -> LeftClockMainPage(
-                        currentTimeMillis = currentTimeMillis,
-                        settings = settings,
-                        isPortrait = isPortrait,
-                        onOpenSettings = { showSettingsModal = true }
-                    )
-                    1 -> LeftBatteryAndAlarmPage(
-                        currentTimeMillis = currentTimeMillis,
-                        settings = settings,
-                        isPortrait = isPortrait
-                    )
-                    2 -> LeftMiniMonthCalendarPage(
-                        currentTimeMillis = currentTimeMillis,
-                        events = calendarEvents,
-                        settings = settings
-                    )
-                    3 -> PhotoFrameWidget(
+                if (page == leftActualCount - 1) {
+                    // 마지막 페이지는 항상 사진 액자 위젯
+                    PhotoFrameWidget(
                         photoUris = settings.photoUris,
                         intervalSeconds = settings.photoIntervalSeconds,
                         scaleType = settings.photoScaleType,
@@ -455,6 +459,33 @@ fun StandByRootScreen(
                         },
                         onOpenSettings = { showSettingsModal = true }
                     )
+                } else if (settings.showFocusTimer && page == leftActualCount - 2) {
+                    // 사진 액자 바로 앞 페이지는 집중 모드 타이머
+                    FocusTimerWidget(
+                        settings = settings,
+                        isPortrait = isPortrait,
+                        onOpenSettings = { showSettingsModal = true },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    when (page) {
+                        0 -> LeftClockMainPage(
+                            currentTimeMillis = currentTimeMillis,
+                            settings = settings,
+                            isPortrait = isPortrait,
+                            onOpenSettings = { showSettingsModal = true }
+                        )
+                        1 -> LeftBatteryAndAlarmPage(
+                            currentTimeMillis = currentTimeMillis,
+                            settings = settings,
+                            isPortrait = isPortrait
+                        )
+                        2 -> LeftMiniMonthCalendarPage(
+                            currentTimeMillis = currentTimeMillis,
+                            events = calendarEvents,
+                            settings = settings
+                        )
+                    }
                 }
             }
 
@@ -1844,6 +1875,72 @@ fun CustomizationDialog(
                                     checkedTrackColor = settings.activePrimaryColor.copy(alpha = 0.5f)
                                 )
                             )
+                        }
+                    }
+                }
+
+                item {
+                    Text("집중 모드 및 타이머", color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        color = Color.White.copy(alpha = 0.05f),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("집중 모드 패널 표시", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                    Text("좌측 패널에 뽀모도로 집중 타이머 위젯 추가", color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp)
+                                }
+                                Switch(
+                                    checked = settings.showFocusTimer,
+                                    onCheckedChange = { onUpdateSettings(settings.copy(showFocusTimer = it)) },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = settings.activePrimaryColor,
+                                        checkedTrackColor = settings.activePrimaryColor.copy(alpha = 0.5f)
+                                    )
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("타이머 완료 소리 알림", color = Color.White, fontSize = 13.sp)
+                                Switch(
+                                    checked = settings.focusAlertSound,
+                                    onCheckedChange = { onUpdateSettings(settings.copy(focusAlertSound = it)) },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = settings.activePrimaryColor,
+                                        checkedTrackColor = settings.activePrimaryColor.copy(alpha = 0.5f)
+                                    )
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("타이머 완료 진동 알림", color = Color.White, fontSize = 13.sp)
+                                Switch(
+                                    checked = settings.focusAlertVibrate,
+                                    onCheckedChange = { onUpdateSettings(settings.copy(focusAlertVibrate = it)) },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = settings.activePrimaryColor,
+                                        checkedTrackColor = settings.activePrimaryColor.copy(alpha = 0.5f)
+                                    )
+                                )
+                            }
                         }
                     }
                 }

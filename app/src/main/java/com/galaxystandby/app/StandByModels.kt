@@ -59,6 +59,21 @@ enum class StandByViewMode(val label: String) {
     FULL_PHOTO("전체화면 사진 액자")
 }
 
+enum class FocusTimerStatus {
+    IDLE,
+    RUNNING,
+    PAUSED,
+    COMPLETED
+}
+
+data class FocusState(
+    val status: FocusTimerStatus = FocusTimerStatus.IDLE,
+    val selectedMinutes: Int = 25,
+    val totalDurationMs: Long = 25 * 60 * 1000L,
+    val remainingMs: Long = 25 * 60 * 1000L,
+    val isDndActive: Boolean = false
+)
+
 data class StandBySettings(
     val fontStyle: StandByFontStyle = StandByFontStyle.DEFAULT_SANS,
     val colorPreset: StandByColorPreset = StandByColorPreset.STANDBY_AMBER,
@@ -72,6 +87,10 @@ data class StandBySettings(
     val selectedCalendarIds: Set<Long>? = null,
     val showGoogleTasks: Boolean = true,
     val showMusicWidget: Boolean = true,
+    val showFocusTimer: Boolean = true,
+    val focusAlertSound: Boolean = true,
+    val focusAlertVibrate: Boolean = true,
+    val focusEnableDnd: Boolean = false,
     val viewMode: StandByViewMode = StandByViewMode.DUAL_SPLIT,
     val photoUris: List<String> = emptyList(),
     val photoIntervalSeconds: Int = 10,

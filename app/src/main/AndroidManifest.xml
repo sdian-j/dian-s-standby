@@ -15,6 +15,12 @@
     <!-- 시스템 시계 알람 연동 권한 -->
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
+    <!-- 진동 제어 권한: 집중 타이머 완료 알림용 -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- 방해 금지(DND) 정책 접근 권한: 집중 타이머 실행 중 StandBy 전용 방해 금지 규칙 설정용 -->
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+
     <!-- Android 11+ (API 30+) 패키지 가시성: 시스템 시계, 알람, 음악 앱 인텐트 가시성 확보 -->
     <queries>
         <intent>
@@ -62,7 +68,18 @@
                 <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="android.intent.category.DESK_DOCK" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.app.action.AUTOMATIC_ZEN_RULE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.zen.automatic.ruleType"
+                android:value="집중 모드" />
         </activity>
+
+        <!-- 집중 타이머 백그라운드 완료 알림 수신 리시버 -->
+        <receiver
+            android:name=".FocusTimerReceiver"
+            android:exported="false" />
 
         <!-- 미디어 세션 접근용 알림 리스너 서비스 (음악 제어 전용) -->
         <service
