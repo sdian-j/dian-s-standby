@@ -57,6 +57,7 @@ object FocusManager {
 
     // 현재 설정 옵션 캐시
     private var dndEnabledOption: Boolean = false
+    private var wasDndAuthorizedAtStart: Boolean = false
     private var alertSoundOption: Boolean = true
     private var alertVibrateOption: Boolean = true
 
@@ -67,6 +68,7 @@ object FocusManager {
      * 앱 시작 시 호출되어 혹시 모를 이전 세션의 잔존 DND 규칙을 안전하게 강제 해제합니다.
      */
     fun initAndSanitize(context: Context) {
+        wasDndAuthorizedAtStart = false
         ensureDndDeactivated(context)
         _state.value = FocusState(
             status = FocusTimerStatus.IDLE,
@@ -125,6 +127,7 @@ object FocusManager {
             android.util.Log.w("StandByFocus", "Exact alarm not available. DND auto-activation suppressed for safety.")
             ensureDndDeactivated(context)
         }
+        wasDndAuthorizedAtStart = dndActive
 
         val scheduleMode = when (scheduleResult) {
             is AlarmScheduleResult.ExactSuccess -> AlarmScheduleMode.EXACT
@@ -156,7 +159,7 @@ object FocusManager {
 
         savedRemainingMs = (targetEndTimeRealtime - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
 
-        if (dndEnabledOption) {
+        if (dndEnabledOption || wasDndAuthorizedAtStart) {
             deactivateDndRule(context)
         }
 
@@ -169,6 +172,7 @@ object FocusManager {
 
     /**
      * 집중 타이머 재개 (알람 예약 결과 반환 및 정확한 알람 미지원 시 DND 자동 활성화 차단)
+     * - 시작 시점에 DND가 정상 승인되지 않았던 타이머는 중간에 권한을 허용하더라도 임의로 DND를 활성화하지 않음
      */
     fun resume(context: Context): AlarmScheduleResult {
         if (_state.value.status != FocusTimerStatus.PAUSED) return AlarmScheduleResult.ExactSuccess
@@ -177,10 +181,11 @@ object FocusManager {
         val scheduleResult = scheduleBackgroundAlarm(context, targetEndTimeRealtime)
 
         var dndActive = false
-        if (dndEnabledOption && scheduleResult is AlarmScheduleResult.ExactSuccess && isNotificationPolicyAccessGranted(context)) {
+        if (wasDndAuthorizedAtStart && dndEnabledOption && scheduleResult is AlarmScheduleResult.ExactSuccess && isNotificationPolicyAccessGranted(context)) {
             activateDndRule(context)
             dndActive = true
         } else {
+            wasDndAuthorizedAtStart = false
             ensureDndDeactivated(context)
         }
 
@@ -204,10 +209,50 @@ object FocusManager {
     }
 
     /**
+     * 설정 화면 복귀(ON_RESUME) 또는 카운트다운 중 권한 상태 재점검
+     * - 권한 철회 시: OS에 의해 취소된 정밀 알람을 비정밀 폴백 알람으로 즉시 재예약하고, StandBy DND를 안전하게 해제
+     * - 권한 신규 허용 시: 이미 진행/일시정지 중인 타이머에는 DND를 임의로 활성화하지 않음
+     */
+    fun onPermissionsRevalidated(context: Context) {
+        val currentStatus = _state.value.status
+        if (currentStatus != FocusTimerStatus.RUNNING && currentStatus != FocusTimerStatus.PAUSED) return
+
+        val hasExact = canScheduleExactAlarms(context)
+        val hasDnd = isNotificationPolicyAccessGranted(context)
+
+        if (!hasExact || !hasDnd) {
+            if (_state.value.isDndActive || wasDndAuthorizedAtStart) {
+                android.util.Log.w(
+                    "StandByFocus",
+                    "Permission revoked during active/paused timer (hasExact=$hasExact, hasDnd=$hasDnd). Deactivating DND immediately."
+                )
+                wasDndAuthorizedAtStart = false
+                ensureDndDeactivated(context)
+            }
+
+            if (currentStatus == FocusTimerStatus.RUNNING && _state.value.alarmScheduleMode == AlarmScheduleMode.EXACT && !hasExact) {
+                val fallbackResult = scheduleBackgroundAlarm(context, targetEndTimeRealtime)
+                val newMode = when (fallbackResult) {
+                    is AlarmScheduleResult.ExactSuccess -> AlarmScheduleMode.EXACT
+                    is AlarmScheduleResult.InexactFallbackSuccess -> AlarmScheduleMode.INEXACT_FALLBACK
+                    is AlarmScheduleResult.Failure -> AlarmScheduleMode.FAILED
+                }
+                _state.value = _state.value.copy(
+                    isDndActive = false,
+                    alarmScheduleMode = newMode
+                )
+            } else if (_state.value.isDndActive) {
+                _state.value = _state.value.copy(isDndActive = false)
+            }
+        }
+    }
+
+    /**
      * 집중 타이머 취소 (초기화)
      */
     fun cancel(context: Context) {
         tickerJob?.cancel()
+        wasDndAuthorizedAtStart = false
         cancelBackgroundAlarm(context)
         ensureDndDeactivated(context)
 
@@ -224,6 +269,7 @@ object FocusManager {
      * 완료 화면에서 확인 후 초기 대기 상태로 복귀
      */
     fun acknowledgeCompletion(context: Context) {
+        wasDndAuthorizedAtStart = false
         ensureDndDeactivated(context)
         _state.value = _state.value.copy(
             status = FocusTimerStatus.IDLE,
@@ -240,6 +286,7 @@ object FocusManager {
     private fun startTickerLoop(context: Context) {
         tickerJob?.cancel()
         tickerJob = scope.launch {
+            var tickCount = 0
             while (isActive) {
                 val now = SystemClock.elapsedRealtime()
                 val rem = targetEndTimeRealtime - now
@@ -248,6 +295,10 @@ object FocusManager {
                     break
                 } else {
                     _state.value = _state.value.copy(remainingMs = rem)
+                    tickCount++
+                    if (tickCount % 10 == 0) {
+                        onPermissionsRevalidated(context)
+                    }
                     delay(300L)
                 }
             }
@@ -259,6 +310,7 @@ object FocusManager {
      */
     private fun onTimerFinished(context: Context) {
         tickerJob?.cancel()
+        wasDndAuthorizedAtStart = false
         cancelBackgroundAlarm(context)
         ensureDndDeactivated(context)
 
@@ -276,6 +328,7 @@ object FocusManager {
      */
     fun onAlarmTriggered(context: Context) {
         tickerJob?.cancel()
+        wasDndAuthorizedAtStart = false
         ensureDndDeactivated(context)
 
         _state.value = _state.value.copy(
@@ -453,6 +506,38 @@ object FocusManager {
     }
 
     /**
+     * Android 12+ (API 31+) 정확한 알람 예약 권한(SCHEDULE_EXACT_ALARM) 시스템 설정 화면 열기
+     */
+    fun openExactAlarmSettings(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                context.startActivity(intent)
+                return
+            } catch (e: Exception) {
+                android.util.Log.w("StandByFocus", "Fallback to general ACTION_REQUEST_SCHEDULE_EXACT_ALARM", e)
+                try {
+                    val fallbackIntent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    }
+                    context.startActivity(fallbackIntent)
+                    return
+                } catch (_: Exception) {}
+            }
+        }
+        try {
+            val appDetailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:${context.packageName}")
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            context.startActivity(appDetailsIntent)
+        } catch (_: Exception) {}
+    }
+
+    /**
      * StandBy 전용 AutomaticZenRule을 획득하거나 생성
      */
     private fun getOrCreateZenRuleId(context: Context, nm: NotificationManager): String? {
@@ -573,6 +658,7 @@ object FocusManager {
                     )
                 }
             }
+            android.util.Log.i("StandByFocus", "ensureDndDeactivated: StandBy ZenRule sanitized to STATE_FALSE")
         } catch (_: Exception) {}
     }
 }

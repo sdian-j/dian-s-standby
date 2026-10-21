@@ -20,6 +20,11 @@ class StandByNotificationListener : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         MusicManager.notifyListenerConnected(this)
+        // 권한 철회(schedule_exact_alarm revoked)나 비정상 종료로 프로세스가 재시작된 경우,
+        // 정밀 알람 권한이 없거나 메모리의 타이머가 초기(IDLE) 상태이면 혹시 남아있을 StandBy DND 규칙을 즉시 해제
+        if (FocusManager.state.value.status == FocusTimerStatus.IDLE || !FocusManager.canScheduleExactAlarms(applicationContext)) {
+            FocusManager.ensureDndDeactivated(applicationContext)
+        }
     }
 
     override fun onListenerDisconnected() {

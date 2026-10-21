@@ -51,25 +51,73 @@ fun FocusTimerWidget(
 
     val focusState by FocusManager.state.collectAsState()
 
-    // 옵션 상태 (설정 저장값 기반)
-    var isDndEnabled by remember(settings.focusEnableDnd) { mutableStateOf(settings.focusEnableDnd) }
+    // DND 및 정확한 알람 권한 상태 동기화
+    var hasDndPermission by remember { mutableStateOf(FocusManager.isNotificationPolicyAccessGranted(context)) }
+    var hasExactAlarmPermission by remember { mutableStateOf(FocusManager.canScheduleExactAlarms(context)) }
+
+    // 옵션 상태 (설정 저장값 기반, 단 권한 미보유 시 안전을 위해 DND 초기값은 OFF로 제한)
+    var isDndEnabled by remember(settings.focusEnableDnd) {
+        mutableStateOf(
+            settings.focusEnableDnd &&
+                FocusManager.isNotificationPolicyAccessGranted(context) &&
+                FocusManager.canScheduleExactAlarms(context)
+        )
+    }
     var alertSound by remember(settings.focusAlertSound) { mutableStateOf(settings.focusAlertSound) }
     var alertVibrate by remember(settings.focusAlertVibrate) { mutableStateOf(settings.focusAlertVibrate) }
 
-    // DND 권한 상태 동기화
-    var hasDndPermission by remember { mutableStateOf(FocusManager.isNotificationPolicyAccessGranted(context)) }
+    var showCustomDialog by remember { mutableStateOf(false) }
+    var showDndPermissionDialog by remember { mutableStateOf(false) }
+    var pendingDndEnableAfterPermission by remember { mutableStateOf(false) }
+    var launchedSettingStep by remember { mutableStateOf(0) } // 0: 없음, 1: 방해금지 설정 이동, 2: 정확한알람 설정 이동
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                hasDndPermission = FocusManager.isNotificationPolicyAccessGranted(context)
+                val newDndPerm = FocusManager.isNotificationPolicyAccessGranted(context)
+                val newExactPerm = FocusManager.canScheduleExactAlarms(context)
+                hasDndPermission = newDndPerm
+                hasExactAlarmPermission = newExactPerm
+
+                // 진행 중/일시정지 중인 타이머의 권한 철회 여부 재점검 (진행 중 타이머에 임의 DND 활성화 금지 포함)
+                FocusManager.onPermissionsRevalidated(context)
+
+                if (pendingDndEnableAfterPermission) {
+                    if (focusState.status == FocusTimerStatus.IDLE) {
+                        if (newDndPerm && newExactPerm) {
+                            isDndEnabled = true
+                            pendingDndEnableAfterPermission = false
+                            launchedSettingStep = 0
+                            Toast.makeText(context, "권한이 확인되어 방해 금지 옵션이 선택되었습니다.", Toast.LENGTH_SHORT).show()
+                        } else if (launchedSettingStep == 1 && newDndPerm && !newExactPerm) {
+                            // 방해 금지 권한 허용 후 복귀 -> 이어서 정확한 알람 권한 안내 다이얼로그 표시
+                            launchedSettingStep = 0
+                            showDndPermissionDialog = true
+                        } else {
+                            // 권한 허용 없이 복귀(거부)한 경우
+                            isDndEnabled = false
+                            pendingDndEnableAfterPermission = false
+                            launchedSettingStep = 0
+                            Toast.makeText(
+                                context,
+                                "권한이 허용되지 않아 방해 금지는 제외하고 일반 타이머를 사용합니다.",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    } else {
+                        // 진행 중인 타이머에는 임의로 DND를 활성화하지 않음
+                        pendingDndEnableAfterPermission = false
+                        launchedSettingStep = 0
+                    }
+                } else if (isDndEnabled && (!newDndPerm || !newExactPerm)) {
+                    // 기존에 켜져 있었으나 권한이 철회된 경우 스위치 자동 해제
+                    isDndEnabled = false
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-
-    var showCustomDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -144,11 +192,21 @@ fun FocusTimerWidget(
                     onSelectPreset = { FocusManager.selectDuration(it) },
                     onOpenCustomDialog = { showCustomDialog = true },
                     onToggleDnd = { enabled ->
-                        if (enabled && !hasDndPermission) {
-                            Toast.makeText(context, "방해 금지 설정을 위해 권한 허용이 필요합니다.", Toast.LENGTH_SHORT).show()
-                            FocusManager.openNotificationPolicySettings(context)
+                        if (enabled) {
+                            val curDnd = FocusManager.isNotificationPolicyAccessGranted(context)
+                            val curExact = FocusManager.canScheduleExactAlarms(context)
+                            hasDndPermission = curDnd
+                            hasExactAlarmPermission = curExact
+                            if (!curDnd || !curExact) {
+                                isDndEnabled = false
+                                showDndPermissionDialog = true
+                            } else {
+                                isDndEnabled = true
+                            }
                         } else {
-                            isDndEnabled = enabled
+                            isDndEnabled = false
+                            pendingDndEnableAfterPermission = false
+                            launchedSettingStep = 0
                         }
                     },
                     onToggleSound = { alertSound = it },
@@ -222,6 +280,37 @@ fun FocusTimerWidget(
                 showCustomDialog = false
             },
             onDismiss = { showCustomDialog = false }
+        )
+    }
+
+    // 방해 금지 및 정확한 알람 권한 안내 다이얼로그
+    if (showDndPermissionDialog) {
+        DndPermissionGuideDialog(
+            accentColor = settings.activePrimaryColor,
+            hasDndPermission = hasDndPermission,
+            hasExactAlarmPermission = hasExactAlarmPermission,
+            onConfirm = {
+                showDndPermissionDialog = false
+                pendingDndEnableAfterPermission = true
+                if (!hasDndPermission) {
+                    launchedSettingStep = 1
+                    FocusManager.openNotificationPolicySettings(context)
+                } else if (!hasExactAlarmPermission) {
+                    launchedSettingStep = 2
+                    FocusManager.openExactAlarmSettings(context)
+                }
+            },
+            onDismiss = {
+                showDndPermissionDialog = false
+                pendingDndEnableAfterPermission = false
+                launchedSettingStep = 0
+                isDndEnabled = false
+                Toast.makeText(
+                    context,
+                    "방해 금지는 제외하고 일반 집중 타이머를 사용합니다.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         )
     }
 }
@@ -668,6 +757,150 @@ private fun CustomDurationDialog(
                         Text("설정", color = Color.Black, fontWeight = FontWeight.Bold)
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * 방해 금지 및 정확한 알람 예약 권한 안내 모달 다이얼로그
+ */
+@Composable
+private fun DndPermissionGuideDialog(
+    accentColor: Color,
+    hasDndPermission: Boolean,
+    hasExactAlarmPermission: Boolean,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = Color(0xFF1C1C1E),
+            shape = RoundedCornerShape(20.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "방해 금지 연동을 위한 권한 안내",
+                    color = Color.White,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold
+                )
+
+                Text(
+                    text = "집중 시간 동안 방해 금지를 안전하게 켜고, 설정한 종료 시각에 정확히 자동 해제하기 위해 아래 권한이 필요합니다.",
+                    color = Color.White.copy(alpha = 0.7f),
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 17.sp
+                )
+
+                // 권한 항목 리스트
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PermissionItemRow(
+                        title = "1. 방해 금지 제어 권한",
+                        desc = "StandBy 전용 집중 규칙 활성화 및 해제",
+                        isGranted = hasDndPermission,
+                        accentColor = accentColor
+                    )
+                    PermissionItemRow(
+                        title = "2. 정확한 알람 예약 권한",
+                        desc = "종료 시각 정각에 방해 금지 자동 해제 보장",
+                        isGranted = hasExactAlarmPermission,
+                        accentColor = accentColor
+                    )
+                }
+
+                Text(
+                    text = "※ 권한을 허용하지 않더라도 방해 금지를 제외한 일반 집중 타이머는 정상적으로 사용할 수 있습니다.\n※ 강제 종료(Force Stop) 시에는 시스템 방해 금지가 유지될 수 있으므로 타이머 화면에서 종료해 주세요.",
+                    color = Color.White.copy(alpha = 0.5f),
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("거부", color = Color.White.copy(alpha = 0.7f))
+                    }
+
+                    Button(
+                        onClick = onConfirm,
+                        colors = ButtonDefaults.buttonColors(containerColor = accentColor),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1.3f)
+                    ) {
+                        Text(
+                            text = if (!hasDndPermission) "방해 금지 권한 설정" else "정확한 알람 권한 설정",
+                            color = Color.Black,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionItemRow(
+    title: String,
+    desc: String,
+    isGranted: Boolean,
+    accentColor: Color
+) {
+    Surface(
+        color = Color.White.copy(alpha = 0.06f),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = desc,
+                    color = Color.White.copy(alpha = 0.55f),
+                    fontSize = 11.sp
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Surface(
+                color = if (isGranted) Color(0xFF30D158).copy(alpha = 0.2f) else accentColor.copy(alpha = 0.2f),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text(
+                    text = if (isGranted) "허용됨 ✓" else "설정 필요",
+                    color = if (isGranted) Color(0xFF30D158) else accentColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
             }
         }
     }
