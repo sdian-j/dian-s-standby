@@ -53,7 +53,7 @@ object FocusManager {
     // 단조 증가 시계 기반 타이머 타임스탬프
     private var targetEndTimeRealtime: Long = 0L
     private var savedRemainingMs: Long = 0L
-    private var totalDurationMs: Long = 25 * 60 * 1000L
+    private var totalDurationMs: Long = 30 * 60 * 1000L
 
     // 현재 설정 옵션 캐시
     private var dndEnabledOption: Boolean = false
@@ -72,9 +72,9 @@ object FocusManager {
         ensureDndDeactivated(context)
         _state.value = FocusState(
             status = FocusTimerStatus.IDLE,
-            selectedMinutes = 25,
-            totalDurationMs = 25 * 60 * 1000L,
-            remainingMs = 25 * 60 * 1000L,
+            selectedMinutes = 30,
+            totalDurationMs = 30 * 60 * 1000L,
+            remainingMs = 30 * 60 * 1000L,
             isDndActive = false,
             alarmScheduleMode = AlarmScheduleMode.NONE,
             alarmScheduleErrorMessage = null

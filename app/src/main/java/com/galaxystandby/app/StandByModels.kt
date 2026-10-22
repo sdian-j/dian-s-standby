@@ -83,9 +83,9 @@ enum class AlarmScheduleMode {
 
 data class FocusState(
     val status: FocusTimerStatus = FocusTimerStatus.IDLE,
-    val selectedMinutes: Int = 25,
-    val totalDurationMs: Long = 25 * 60 * 1000L,
-    val remainingMs: Long = 25 * 60 * 1000L,
+    val selectedMinutes: Int = 30,
+    val totalDurationMs: Long = 30 * 60 * 1000L,
+    val remainingMs: Long = 30 * 60 * 1000L,
     val isDndActive: Boolean = false,
     val alarmScheduleMode: AlarmScheduleMode = AlarmScheduleMode.NONE,
     val alarmScheduleErrorMessage: String? = null

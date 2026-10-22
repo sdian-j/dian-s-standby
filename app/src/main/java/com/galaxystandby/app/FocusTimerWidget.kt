@@ -34,7 +34,7 @@ import kotlin.math.roundToInt
 /**
  * GalaxyStandBy 집중 모드 및 타이머 위젯
  *
- * - 15/25/45분 및 사용자 지정 시간
+ * - 15/30/45분 및 사용자 지정 시간
  * - 시작 / 일시정지 / 재개 / 취소
  * - 독립 소리/진동 완료 알림
  * - StandBy 전용 AutomaticZenRule DND 연동
@@ -349,12 +349,12 @@ private fun IdleTimerView(
             letterSpacing = 2.sp
         )
 
-        // 프리셋 버튼 목록 (15분 / 25분 / 45분 / 직접입력)
+        // 프리셋 버튼 목록 (15분 / 30분 / 45분 / 직접입력)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            val presets = listOf(1, 15, 25, 45)
+            val presets = listOf(15, 30, 45)
             presets.forEach { mins ->
                 val isSelected = (focusState.selectedMinutes == mins)
                 Surface(
@@ -747,7 +747,7 @@ private fun CustomDurationDialog(
 
                     Button(
                         onClick = {
-                            val mins = textValue.toIntOrNull()?.coerceIn(1, 180) ?: 25
+                            val mins = textValue.toIntOrNull()?.coerceIn(1, 180) ?: 30
                             onConfirm(mins)
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF9F0A)),
