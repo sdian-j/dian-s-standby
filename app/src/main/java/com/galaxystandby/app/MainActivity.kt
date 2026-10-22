@@ -85,6 +85,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var repository: GoogleWorkspaceRepository
     private var settingsState = mutableStateOf(StandBySettings())
+    private var hasCompletedInitialSetupState = mutableStateOf(true)
 
     // 충전 케이블 분리 시 자동 종료를 위한 브로드캐스트 리시버 (갤럭시 모드 및 루틴 보조)
     private val powerDisconnectReceiver = object : BroadcastReceiver() {
@@ -122,9 +123,15 @@ class MainActivity : ComponentActivity() {
                 StandByRootScreen(
                     repository = repository,
                     settings = settingsState.value,
+                    hasCompletedInitialSetup = hasCompletedInitialSetupState.value,
                     onUpdateSettings = { updated ->
                         settingsState.value = updated
                         saveSettings(updated)
+                    },
+                    onCompleteInitialSetup = { updated ->
+                        settingsState.value = updated
+                        hasCompletedInitialSetupState.value = true
+                        saveSettings(updated, markInitialSetupCompleted = true)
                     }
                 )
             }
@@ -152,6 +159,38 @@ class MainActivity : ComponentActivity() {
 
     private fun loadSavedSettings() {
         val prefs = getSharedPreferences("galaxy_standby_prefs", Context.MODE_PRIVATE)
+
+        // 기본 설정값을 저장하기 전에 기존 설치 사용자 여부를 먼저 판정하여 초기 설정 강제 재표시를 방지합니다.
+        val explicitSetupCompleted = prefs.getBoolean("has_completed_initial_setup", false)
+        val isExistingUser = if (explicitSetupCompleted) {
+            true
+        } else {
+            val knownSettingKeys = listOf(
+                "font_style", "color_preset", "custom_hue", "clock_scale",
+                "show_seconds", "use_24h", "night_dim", "auto_close_unplug",
+                "burn_in_protection", "selected_calendar_ids", "show_calendar",
+                "show_google_tasks", "show_music_widget", "show_focus_timer",
+                "view_mode", "photo_uris"
+            )
+            val hasSavedMainSettings = knownSettingKeys.any { prefs.contains(it) }
+            val hasSavedPhotoPermissions = try {
+                contentResolver.persistedUriPermissions.isNotEmpty()
+            } catch (_: Exception) {
+                false
+            }
+            val hasGrantedCalendarPermission = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.READ_CALENDAR
+            ) == PackageManager.PERMISSION_GRANTED
+            val hasSignedInGoogleAccount = GoogleSignIn.getLastSignedInAccount(this)?.account != null
+
+            hasSavedMainSettings || hasSavedPhotoPermissions || hasGrantedCalendarPermission || hasSignedInGoogleAccount
+        }
+
+        if (isExistingUser && !explicitSetupCompleted) {
+            prefs.edit().putBoolean("has_completed_initial_setup", true).apply()
+        }
+        hasCompletedInitialSetupState.value = isExistingUser
+
         val fontName = prefs.getString("font_style", StandByFontStyle.DEFAULT_SANS.name)
         val colorName = prefs.getString("color_preset", StandByColorPreset.STANDBY_AMBER.name)
         val customHue = if (prefs.contains("custom_hue")) prefs.getFloat("custom_hue", 30f) else null
@@ -163,6 +202,7 @@ class MainActivity : ComponentActivity() {
             null
         }
 
+        val showCalendar = prefs.getBoolean("show_calendar", true)
         val showMusicWidget = prefs.getBoolean("show_music_widget", true)
         val showFocusTimer = prefs.getBoolean("show_focus_timer", true)
         val focusAlertSound = prefs.getBoolean("focus_alert_sound", true)
@@ -186,6 +226,7 @@ class MainActivity : ComponentActivity() {
             autoCloseOnUnplug = prefs.getBoolean("auto_close_unplug", true),
             burnInProtection = prefs.getBoolean("burn_in_protection", true),
             selectedCalendarIds = calIds,
+            showCalendar = showCalendar,
             showGoogleTasks = prefs.getBoolean("show_google_tasks", true),
             showMusicWidget = showMusicWidget,
             showFocusTimer = showFocusTimer,
@@ -200,8 +241,11 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun saveSettings(s: StandBySettings) {
+    private fun saveSettings(s: StandBySettings, markInitialSetupCompleted: Boolean = false) {
         val prefs = getSharedPreferences("galaxy_standby_prefs", Context.MODE_PRIVATE).edit()
+        if (markInitialSetupCompleted) {
+            prefs.putBoolean("has_completed_initial_setup", true)
+        }
         prefs.putString("font_style", s.fontStyle.name)
         prefs.putString("color_preset", s.colorPreset.name)
         if (s.customHue != null) {
@@ -220,6 +264,7 @@ class MainActivity : ComponentActivity() {
         } else {
             prefs.remove("selected_calendar_ids")
         }
+        prefs.putBoolean("show_calendar", s.showCalendar)
         prefs.putBoolean("show_google_tasks", s.showGoogleTasks)
         prefs.putBoolean("show_music_widget", s.showMusicWidget)
         prefs.putBoolean("show_focus_timer", s.showFocusTimer)
@@ -250,7 +295,9 @@ class MainActivity : ComponentActivity() {
 fun StandByRootScreen(
     repository: GoogleWorkspaceRepository,
     settings: StandBySettings,
-    onUpdateSettings: (StandBySettings) -> Unit
+    hasCompletedInitialSetup: Boolean,
+    onUpdateSettings: (StandBySettings) -> Unit,
+    onCompleteInitialSetup: (StandBySettings) -> Unit
 ) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
@@ -307,32 +354,47 @@ fun StandByRootScreen(
     var pendingConsentIntent by remember { mutableStateOf<Intent?>(null) }
     var isSyncing by remember { mutableStateOf(false) }
 
-    // 설정 모달 및 캘린더 선택 모달 상태
+    // 설정 모달, 캘린더 선택 모달 및 최초 연동 선택 모달 상태
     var showSettingsModal by remember { mutableStateOf(false) }
     var showCalendarPickerModal by remember { mutableStateOf(false) }
+    var showInitialSetupModal by remember(hasCompletedInitialSetup) { mutableStateOf(!hasCompletedInitialSetup) }
+    var isInitialSetupReopenedFromSettings by remember { mutableStateOf(false) }
+    var pendingGoogleSignInAfterCalendarPermission by remember { mutableStateOf(false) }
+    var pendingOpenCalendarPickerAfterPermission by remember { mutableStateOf(false) }
 
-    // 데이터 동기화 함수
-    fun refreshAllData() {
+    // 데이터 동기화 함수 (선택 기능 OFF 상태일 때는 불필요한 조회·네트워크 호출 완전 차단)
+    fun refreshAllData(
+        activeShowCalendar: Boolean = settings.showCalendar,
+        activeShowTasks: Boolean = settings.showGoogleTasks
+    ) {
         scope.launch {
+            if (!activeShowCalendar && !activeShowTasks) {
+                calendarEvents = emptyList()
+                isSyncing = false
+                return@launch
+            }
             isSyncing = true
-            if (hasCalendarPermission) {
+            if (activeShowCalendar && hasCalendarPermission) {
                 calendarEvents = repository.fetchUpcomingCalendarEvents(settings.selectedCalendarIds)
             } else {
                 calendarEvents = emptyList()
             }
-            googleAccount?.let { account ->
-                val result = repository.fetchGoogleTasks(account)
-                result.onSuccess { fetched ->
-                    // 미완료 할 일만 화면에 유지
-                    googleTasks = fetched.filter { !it.isCompleted }
-                    tasksError = null
-                    pendingConsentIntent = null
-                }.onFailure { err ->
-                    if (err is UserRecoverableAuthException && err.intent != null) {
-                        pendingConsentIntent = err.intent
-                        tasksError = "Google Tasks 접근 권한 승인이 필요합니다. 여기를 터치해 권한을 허용해 주세요."
-                    } else {
-                        tasksError = "Tasks 동기화 오류: ${err.localizedMessage ?: "네트워크 또는 OAuth 설정을 확인해 주세요."}"
+            if (activeShowTasks) {
+                googleAccount?.let { account ->
+                    val result = repository.fetchGoogleTasks(account)
+                    result.onSuccess { fetched ->
+                        // 미완료 할 일만 화면에 유지
+                        googleTasks = fetched.filter { !it.isCompleted }
+                        tasksError = null
+                        pendingConsentIntent = null
+                    }.onFailure { err ->
+                        android.util.Log.w("StandByTasks", "Google Tasks fetch error", err)
+                        if (err is UserRecoverableAuthException && err.intent != null) {
+                            pendingConsentIntent = err.intent
+                            tasksError = "Google Tasks 접근 권한 승인이 필요합니다. 여기를 터치해 권한을 허용해 주세요."
+                        } else {
+                            tasksError = "할 일 목록을 불러오지 못했습니다. 네트워크 상태를 확인하거나 잠시 후 다시 시도해 주세요."
+                        }
                     }
                 }
             }
@@ -340,12 +402,28 @@ fun StandByRootScreen(
         }
     }
 
-    // 캘린더 권한 런처
-    val calendarPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        hasCalendarPermission = granted
-        if (granted) refreshAllData()
+    // ON_RESUME 시 캘린더 권한 변경 감지 (권한 철회 시 이전 일정 데이터 즉시 숨김)
+    val rootLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(rootLifecycleOwner, settings.showCalendar) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val grantedNow = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.READ_CALENDAR
+                ) == PackageManager.PERMISSION_GRANTED
+                val wasGranted = hasCalendarPermission
+                hasCalendarPermission = grantedNow
+                if (!grantedNow) {
+                    calendarEvents = emptyList()
+                } else if (!wasGranted && settings.showCalendar) {
+                    refreshAllData(activeShowCalendar = true)
+                }
+            }
+        }
+        rootLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            rootLifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     // Google OAuth 권한 추가 승인 런처
@@ -365,14 +443,37 @@ fun StandByRootScreen(
             val signedInAccount = task.getResult(ApiException::class.java)
             googleAccount = signedInAccount.account
             tasksError = null
-            refreshAllData()
+            refreshAllData(activeShowTasks = true)
         } catch (e: ApiException) {
+            android.util.Log.w("StandByTasks", "Google sign-in failed: statusCode=${e.statusCode}", e)
             val fallbackAccount = GoogleSignIn.getLastSignedInAccount(context)?.account
             if (fallbackAccount != null) {
                 googleAccount = fallbackAccount
-                refreshAllData()
+                refreshAllData(activeShowTasks = true)
             } else {
-                tasksError = "Google 로그인 실패 (코드 ${e.statusCode}): Google Cloud OAuth 설정을 확인해 주세요."
+                tasksError = "Google 계정 연결이 완료되지 않았습니다. 다시 시도하거나 연결 없이 다른 기능을 계속 사용할 수 있습니다."
+            }
+        }
+    }
+
+    // 캘린더 권한 런처
+    val calendarPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCalendarPermission = granted
+        if (!granted) {
+            calendarEvents = emptyList()
+        } else {
+            refreshAllData(activeShowCalendar = true)
+            if (pendingOpenCalendarPickerAfterPermission && !pendingGoogleSignInAfterCalendarPermission) {
+                showCalendarPickerModal = true
+            }
+        }
+        pendingOpenCalendarPickerAfterPermission = false
+        if (pendingGoogleSignInAfterCalendarPermission) {
+            pendingGoogleSignInAfterCalendarPermission = false
+            if (googleAccount == null) {
+                googleSignInLauncher.launch(googleSignInClient.signInIntent)
             }
         }
     }
@@ -395,16 +496,37 @@ fun StandByRootScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        googleSignInClient.silentSignIn().addOnSuccessListener { account ->
-            if (account.account != null) {
-                googleAccount = account.account
+    // Google Tasks 표시가 활성화된 경우에만 기존 로그인 세션 확인 및 silentSignIn 수행
+    LaunchedEffect(settings.showGoogleTasks) {
+        if (settings.showGoogleTasks && googleAccount == null) {
+            val cachedAccount = GoogleSignIn.getLastSignedInAccount(context)?.account
+            if (cachedAccount != null) {
+                googleAccount = cachedAccount
+            } else {
+                googleSignInClient.silentSignIn().addOnSuccessListener { account ->
+                    if (account.account != null) {
+                        googleAccount = account.account
+                    }
+                }
             }
         }
     }
 
-    // 주기적 동기화 (앱 시작 시 캘린더 권한 강제 팝업 완전 제거, 사용자가 원할 때만 허용)
-    LaunchedEffect(hasCalendarPermission, googleAccount, settings.selectedCalendarIds) {
+    // 주기적 동기화 (캘린더·Tasks가 모두 OFF이면 불필요한 주기적 갱신을 중단하고, 다시 ON 되면 즉시 동기화 재개)
+    LaunchedEffect(
+        settings.showCalendar,
+        hasCalendarPermission,
+        settings.selectedCalendarIds,
+        settings.showGoogleTasks,
+        googleAccount
+    ) {
+        if (!settings.showCalendar) {
+            calendarEvents = emptyList()
+        }
+        if (!settings.showCalendar && !settings.showGoogleTasks) {
+            isSyncing = false
+            return@LaunchedEffect
+        }
         while (true) {
             refreshAllData()
             delay(5 * 60 * 1000L)
@@ -421,11 +543,16 @@ fun StandByRootScreen(
         rememberPagerState(initialPage = leftInitialPage, pageCount = { virtualLoopTotal })
     }
 
-    val baseRightCount = if (settings.showGoogleTasks) 3 else 1
-    val musicCount = if (settings.showMusicWidget) 1 else 0
-    val rightActualCount = baseRightCount + musicCount + 1
+    val rightPages = remember(
+        settings.showCalendar,
+        settings.showGoogleTasks,
+        settings.showMusicWidget
+    ) {
+        settings.activeRightPanePages
+    }
+    val rightActualCount = rightPages.size.coerceAtLeast(1)
     val rightInitialPage = (virtualLoopTotal / 2) - ((virtualLoopTotal / 2) % rightActualCount)
-    val rightPagerState = key(rightActualCount) {
+    val rightPagerState = key(rightPages) {
         rememberPagerState(initialPage = rightInitialPage, pageCount = { virtualLoopTotal })
     }
 
@@ -501,41 +628,18 @@ fun StandByRootScreen(
         }
     }
 
-    // 캘린더/할 일 영역 컴포저블
+    // 캘린더/할 일 영역 컴포저블 (활성 페이지 목록에 따른 동적 무한 Pager 구성)
     val googleWorkspacePane: @Composable (Modifier) -> Unit = { paneModifier ->
         Box(modifier = paneModifier) {
-            VerticalPager(
-                state = rightPagerState,
-                modifier = Modifier.fillMaxSize()
-            ) { virtualPage ->
-                val page = ((virtualPage % rightActualCount) + rightActualCount) % rightActualCount
-                if (page == rightActualCount - 1) {
-                    // 마지막 페이지는 항상 사진 액자 위젯
-                    PhotoFrameWidget(
-                        photoUris = settings.photoUris,
-                        intervalSeconds = settings.photoIntervalSeconds,
-                        scaleType = settings.photoScaleType,
-                        showClock = settings.showClockOnPhoto,
-                        currentTimeMillis = currentTimeMillis,
-                        settings = settings,
-                        isFullScreen = false,
-                        onOpenPhotoPicker = {
-                            photoPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
-                        },
-                        onOpenSettings = { showSettingsModal = true }
-                    )
-                } else if (settings.showMusicWidget && page == rightActualCount - 2) {
-                    // 사진 액자 바로 앞 페이지는 음악 제어 위젯
-                    MusicWidget(
-                        settings = settings,
-                        isPortrait = isPortrait,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    when (page) {
-                        0 -> RightGoogleCalendarPage(
+            key(rightPages) {
+                VerticalPager(
+                    state = rightPagerState,
+                    userScrollEnabled = rightActualCount > 1,
+                    modifier = Modifier.fillMaxSize()
+                ) { virtualPage ->
+                    val pageIndex = ((virtualPage % rightActualCount) + rightActualCount) % rightActualCount
+                    when (rightPages[pageIndex]) {
+                        RightPanePage.CALENDAR -> RightGoogleCalendarPage(
                             events = calendarEvents,
                             hasPermission = hasCalendarPermission,
                             settings = settings,
@@ -547,9 +651,12 @@ fun StandByRootScreen(
                             onOpenCalendarPicker = {
                                 showCalendarPickerModal = true
                             },
+                            onHideCalendarPanel = {
+                                onUpdateSettings(settings.copy(showCalendar = false))
+                            },
                             onRefresh = { refreshAllData() }
                         )
-                        1 -> RightGoogleTasksPage(
+                        RightPanePage.GOOGLE_TASKS -> RightGoogleTasksPage(
                             tasks = googleTasks,
                             googleAccount = googleAccount,
                             errorMessage = tasksError,
@@ -583,24 +690,45 @@ fun StandByRootScreen(
                                     result.onSuccess {
                                         refreshAllData()
                                     }.onFailure { err ->
+                                        android.util.Log.w("StandByTasks", "Google Tasks toggle error", err)
                                         // 3. 실패 시 원래 목록으로 즉시 복구하고 오류 배너 표시
                                         googleTasks = previousTasks
                                         if (err is UserRecoverableAuthException && err.intent != null) {
                                             pendingConsentIntent = err.intent
                                             tasksError = "권한 승인이 필요합니다. 이 알림을 터치해 Google Tasks 권한을 허용해 주세요."
                                         } else {
-                                            tasksError = "할 일 완료 처리 실패(원래 상태로 복구됨): ${err.localizedMessage ?: "네트워크 오류"}"
+                                            tasksError = "할 일 완료 처리에 실패하여 원래 상태로 복구되었습니다. 잠시 후 다시 시도해 주세요."
                                         }
                                     }
                                 }
                             },
                             onRefresh = { refreshAllData() }
                         )
-                        2 -> RightCombinedSummaryPage(
+                        RightPanePage.COMBINED_SUMMARY -> RightCombinedSummaryPage(
                             events = calendarEvents,
                             tasks = googleTasks,
                             settings = settings,
                             reserveTopEndSpace = !isPortrait
+                        )
+                        RightPanePage.MUSIC -> MusicWidget(
+                            settings = settings,
+                            isPortrait = isPortrait,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        RightPanePage.PHOTO_FRAME -> PhotoFrameWidget(
+                            photoUris = settings.photoUris,
+                            intervalSeconds = settings.photoIntervalSeconds,
+                            scaleType = settings.photoScaleType,
+                            showClock = settings.showClockOnPhoto,
+                            currentTimeMillis = currentTimeMillis,
+                            settings = settings,
+                            isFullScreen = false,
+                            onOpenPhotoPicker = {
+                                photoPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            onOpenSettings = { showSettingsModal = true }
                         )
                     }
                 }
@@ -745,6 +873,11 @@ fun StandByRootScreen(
                     showSettingsModal = false
                     showCalendarPickerModal = true
                 },
+                onOpenInitialSetup = {
+                    showSettingsModal = false
+                    isInitialSetupReopenedFromSettings = true
+                    showInitialSetupModal = true
+                },
                 onOpenPhotoPicker = {
                     photoPickerLauncher.launch(
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -769,9 +902,53 @@ fun StandByRootScreen(
                 },
                 onUpdateSettings = { updated ->
                     onUpdateSettings(updated)
-                    refreshAllData()
+                    refreshAllData(activeShowCalendar = updated.showCalendar, activeShowTasks = updated.showGoogleTasks)
                 },
                 onDismiss = { showCalendarPickerModal = false }
+            )
+        }
+
+        // 최초 실행 및 재설정용 선택형 서비스 연동 안내 모달 다이얼로그
+        AnimatedVisibility(
+            visible = showInitialSetupModal,
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            InitialSetupDialog(
+                settings = settings,
+                isPortrait = isPortrait,
+                isReopenedFromSettings = isInitialSetupReopenedFromSettings,
+                hasCalendarPermission = hasCalendarPermission,
+                googleAccount = googleAccount,
+                onApplySelection = { useCalendar, useGoogleTasks ->
+                    val updated = settings.copy(
+                        showCalendar = useCalendar,
+                        showGoogleTasks = useGoogleTasks
+                    )
+                    onCompleteInitialSetup(updated)
+                    showInitialSetupModal = false
+                    isInitialSetupReopenedFromSettings = false
+
+                    val needCalPermission = useCalendar && !hasCalendarPermission
+                    val needTasksSignIn = useGoogleTasks && googleAccount == null
+
+                    if (needCalPermission) {
+                        pendingOpenCalendarPickerAfterPermission = true
+                        pendingGoogleSignInAfterCalendarPermission = needTasksSignIn
+                        calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
+                    } else if (needTasksSignIn) {
+                        googleSignInLauncher.launch(googleSignInClient.signInIntent)
+                    } else {
+                        refreshAllData(activeShowCalendar = useCalendar, activeShowTasks = useGoogleTasks)
+                    }
+                },
+                onDismissCancel = {
+                    // 재설정 화면을 취소하면 기존 선택값을 그대로 유지하고, 최초 실행에서 닫으면 현재 설정 기준으로 완료 처리
+                    if (!isInitialSetupReopenedFromSettings) {
+                        onCompleteInitialSetup(settings)
+                    }
+                    showInitialSetupModal = false
+                    isInitialSetupReopenedFromSettings = false
+                }
             )
         }
     }
@@ -1152,6 +1329,7 @@ fun RightGoogleCalendarPage(
     reserveTopEndSpace: Boolean,
     onRequestPermission: () -> Unit,
     onOpenCalendarPicker: () -> Unit,
+    onHideCalendarPanel: () -> Unit,
     onRefresh: () -> Unit
 ) {
     Column(
@@ -1215,35 +1393,53 @@ fun RightGoogleCalendarPage(
         Spacer(modifier = Modifier.height(12.dp))
 
         if (!hasPermission) {
-            Surface(
-                color = Color.White.copy(alpha = 0.08f),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onRequestPermission() }
-            ) {
-                Column(modifier = Modifier.padding(18.dp)) {
-                    Text(
-                        text = "캘린더 일정을 연동할 수 있습니다",
-                        color = settings.activePrimaryColor,
-                        fontFamily = settings.fontStyle.fontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 16.sp
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "여기를 터치해 권한을 허용하면 기기에 등록된 Google·삼성 캘린더 일정을 실시간으로 불러옵니다.",
-                        color = Color.White.copy(alpha = 0.85f),
-                        fontFamily = settings.fontStyle.fontFamily,
-                        fontSize = 13.sp
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = "※ 권한을 허용하지 않아도 시계, 배터리 등 기본 기능은 제한 없이 정상 동작합니다.",
-                        color = Color.White.copy(alpha = 0.45f),
-                        fontFamily = settings.fontStyle.fontFamily,
-                        fontSize = 11.sp
-                    )
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Surface(
+                    color = Color.White.copy(alpha = 0.08f),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onRequestPermission() }
+                ) {
+                    Column(modifier = Modifier.padding(18.dp)) {
+                        Text(
+                            text = "캘린더 일정을 연동할 수 있습니다",
+                            color = settings.activePrimaryColor,
+                            fontFamily = settings.fontStyle.fontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "여기를 터치해 권한을 허용하면 Android 기기에 등록되어 접근 가능한 공용 캘린더(Google, 삼성, 아웃룩 등) 일정을 불러옵니다.",
+                            color = Color.White.copy(alpha = 0.85f),
+                            fontFamily = settings.fontStyle.fontFamily,
+                            fontSize = 13.sp
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "※ 권한을 허용하지 않아도 시계, 배터리, 음악, 집중 타이머 등 기본 기능은 제한 없이 정상 동작합니다.",
+                            color = Color.White.copy(alpha = 0.45f),
+                            fontFamily = settings.fontStyle.fontFamily,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    TextButton(onClick = onHideCalendarPanel) {
+                        Text(
+                            text = "캘린더 일정 패널 숨기기 (사용 안 함)",
+                            color = Color.White.copy(alpha = 0.5f),
+                            fontFamily = settings.fontStyle.fontFamily,
+                            fontSize = 12.sp
+                        )
+                    }
                 }
             }
         } else if (events.isEmpty()) {
@@ -1485,7 +1681,7 @@ fun RightGoogleTasksPage(
                 ) {
                     TextButton(onClick = onHideTasksPanel) {
                         Text(
-                            text = "Google Tasks 패널 숨기기 (캘린더 전용으로 사용)",
+                            text = "Google Tasks 패널 숨기기 (연결하지 않고 사용)",
                             color = Color.White.copy(alpha = 0.5f),
                             fontFamily = settings.fontStyle.fontFamily,
                             fontSize = 12.sp
@@ -1692,6 +1888,7 @@ fun CustomizationDialog(
     isPortrait: Boolean,
     onUpdateSettings: (StandBySettings) -> Unit,
     onOpenCalendarPicker: () -> Unit,
+    onOpenInitialSetup: () -> Unit,
     onOpenPhotoPicker: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1817,9 +2014,28 @@ fun CustomizationDialog(
                 }
 
                 item {
-                    Text("캘린더 및 할 일 연동", color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text("캘린더 및 할 일 연동 (선택 기능)", color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(modifier = Modifier.height(8.dp))
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("캘린더 일정 패널 표시", color = Color.White, fontSize = 14.sp)
+                                Text("Android 기기에 등록된 공용 캘린더 일정 표시", color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp)
+                            }
+                            Switch(
+                                checked = settings.showCalendar,
+                                onCheckedChange = { onUpdateSettings(settings.copy(showCalendar = it)) },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = settings.activePrimaryColor,
+                                    checkedTrackColor = settings.activePrimaryColor.copy(alpha = 0.5f)
+                                )
+                            )
+                        }
+
                         Surface(
                             color = Color.White.copy(alpha = 0.06f),
                             shape = RoundedCornerShape(12.dp),
@@ -1840,6 +2056,7 @@ fun CustomizationDialog(
                                         fontWeight = FontWeight.Medium
                                     )
                                     val countText = when {
+                                        !settings.showCalendar -> "패널 숨김 상태 (선택 설정 보존됨)"
                                         settings.selectedCalendarIds == null -> "모든 캘린더 표시 중 (기본값)"
                                         settings.selectedCalendarIds.isEmpty() -> "선택된 캘린더 없음 (일정 숨김)"
                                         else -> "${settings.selectedCalendarIds.size}개 캘린더 선택됨"
@@ -1863,9 +2080,9 @@ fun CustomizationDialog(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text("Google Tasks 패널 표시", color = Color.White, fontSize = 14.sp)
-                                Text("비활성화 시 캘린더 단독 패널로 작동", color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp)
+                                Text("비활성화 시 Tasks 및 브리핑 페이지 숨김", color = Color.White.copy(alpha = 0.5f), fontSize = 11.sp)
                             }
                             Switch(
                                 checked = settings.showGoogleTasks,
@@ -1875,6 +2092,39 @@ fun CustomizationDialog(
                                     checkedTrackColor = settings.activePrimaryColor.copy(alpha = 0.5f)
                                 )
                             )
+                        }
+
+                        Surface(
+                            color = Color.White.copy(alpha = 0.06f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onOpenInitialSetup() }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text(
+                                        text = "초기 연동 설정 다시 열기",
+                                        color = Color.White,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = "캘린더 및 Google Tasks 사용 여부를 한 화면에서 다시 선택합니다",
+                                        color = Color.White.copy(alpha = 0.55f),
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Default.ChevronRight,
+                                    contentDescription = null,
+                                    tint = Color.White.copy(alpha = 0.5f)
+                                )
+                            }
                         }
                     }
                 }
@@ -2425,4 +2675,288 @@ fun CalendarSelectionDialog(
         }
     }
 }
+
+@Composable
+fun InitialSetupDialog(
+    settings: StandBySettings,
+    isPortrait: Boolean,
+    isReopenedFromSettings: Boolean,
+    hasCalendarPermission: Boolean,
+    googleAccount: Account?,
+    onApplySelection: (useCalendar: Boolean, useGoogleTasks: Boolean) -> Unit,
+    onDismissCancel: () -> Unit
+) {
+    var selectedUseCalendar by remember(settings.showCalendar, isReopenedFromSettings) {
+        mutableStateOf(settings.showCalendar)
+    }
+    var selectedUseGoogleTasks by remember(settings.showGoogleTasks, isReopenedFromSettings) {
+        mutableStateOf(settings.showGoogleTasks)
+    }
+
+    Surface(
+        color = Color(0xFF141416),
+        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier
+            .fillMaxWidth(if (isPortrait) 0.96f else 0.84f)
+            .fillMaxHeight(if (isPortrait) 0.84f else 0.88f)
+            .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(22.dp))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(20.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isReopenedFromSettings) "선택형 서비스 연동 설정" else "GalaxyStandBy 초기 연동 설정",
+                        color = Color.White,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "시계·배터리·사진 액자·음악·집중 타이머는 연동 없이 바로 사용할 수 있습니다.",
+                        color = Color.White.copy(alpha = 0.6f),
+                        fontSize = 12.sp
+                    )
+                }
+                if (isReopenedFromSettings) {
+                    IconButton(onClick = onDismissCancel) {
+                        Icon(Icons.Default.Close, contentDescription = "취소", tint = Color.White)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // 1. 캘린더 선택 카드
+                item {
+                    Surface(
+                        color = Color.White.copy(alpha = 0.06f),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CalendarToday,
+                                    contentDescription = null,
+                                    tint = settings.activePrimaryColor,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "캘린더 일정 표시 (선택)",
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Android 기기에 등록되어 접근 가능한 공용 캘린더(Google, 삼성, 아웃룩 등)의 오늘·내일 일정을 스탠바이 화면에 표시합니다.",
+                                color = Color.White.copy(alpha = 0.72f),
+                                fontSize = 12.sp
+                            )
+                            if (hasCalendarPermission) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "현재 상태: 캘린더 읽기 권한 허용됨",
+                                    color = settings.activePrimaryColor,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Surface(
+                                    color = if (selectedUseCalendar) settings.activePrimaryColor.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (selectedUseCalendar) settings.activePrimaryColor else Color.Transparent,
+                                            shape = RoundedCornerShape(10.dp)
+                                        )
+                                        .clickable { selectedUseCalendar = true }
+                                ) {
+                                    Text(
+                                        text = "캘린더 사용",
+                                        color = if (selectedUseCalendar) settings.activePrimaryColor else Color.White.copy(alpha = 0.8f),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                        modifier = Modifier.padding(vertical = 10.dp)
+                                    )
+                                }
+                                Surface(
+                                    color = if (!selectedUseCalendar) settings.activePrimaryColor.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (!selectedUseCalendar) settings.activePrimaryColor else Color.Transparent,
+                                            shape = RoundedCornerShape(10.dp)
+                                        )
+                                        .clickable { selectedUseCalendar = false }
+                                ) {
+                                    Text(
+                                        text = "건너뛰기",
+                                        color = if (!selectedUseCalendar) settings.activePrimaryColor else Color.White.copy(alpha = 0.8f),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                        modifier = Modifier.padding(vertical = 10.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Google Tasks 선택 카드
+                item {
+                    Surface(
+                        color = Color.White.copy(alpha = 0.06f),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.TaskAlt,
+                                    contentDescription = null,
+                                    tint = settings.activePrimaryColor,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Google Tasks를 연결하시겠습니까? (선택)",
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Google Tasks의 할 일을 스탠바이 화면에서 확인하고 완료할 수 있습니다. 연결하지 않아도 다른 기능은 정상적으로 사용할 수 있습니다.",
+                                color = Color.White.copy(alpha = 0.72f),
+                                fontSize = 12.sp
+                            )
+                            if (googleAccount != null) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "현재 연결된 계정: ${googleAccount.name}",
+                                    color = settings.activePrimaryColor,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Surface(
+                                    color = if (selectedUseGoogleTasks) settings.activePrimaryColor.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (selectedUseGoogleTasks) settings.activePrimaryColor else Color.Transparent,
+                                            shape = RoundedCornerShape(10.dp)
+                                        )
+                                        .clickable { selectedUseGoogleTasks = true }
+                                ) {
+                                    Text(
+                                        text = "Google Tasks 연결",
+                                        color = if (selectedUseGoogleTasks) settings.activePrimaryColor else Color.White.copy(alpha = 0.8f),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                        modifier = Modifier.padding(vertical = 10.dp)
+                                    )
+                                }
+                                Surface(
+                                    color = if (!selectedUseGoogleTasks) settings.activePrimaryColor.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (!selectedUseGoogleTasks) settings.activePrimaryColor else Color.Transparent,
+                                            shape = RoundedCornerShape(10.dp)
+                                        )
+                                        .clickable { selectedUseGoogleTasks = false }
+                                ) {
+                                    Text(
+                                        text = "연결하지 않고 사용",
+                                        color = if (!selectedUseGoogleTasks) settings.activePrimaryColor else Color.White.copy(alpha = 0.8f),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                        modifier = Modifier.padding(vertical = 10.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (isReopenedFromSettings) {
+                    TextButton(onClick = onDismissCancel) {
+                        Text("취소 (기존 설정 유지)", color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
+                    }
+                } else {
+                    TextButton(
+                        onClick = {
+                            onApplySelection(false, false)
+                        }
+                    ) {
+                        Text("모두 건너뛰고 시작", color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        onApplySelection(selectedUseCalendar, selectedUseGoogleTasks)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = settings.activePrimaryColor)
+                ) {
+                    Text(
+                        text = if (isReopenedFromSettings) "선택 적용" else "설정 완료 및 시작",
+                        color = Color.Black,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+}
+
 

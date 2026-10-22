@@ -59,6 +59,14 @@ enum class StandByViewMode(val label: String) {
     FULL_PHOTO("전체화면 사진 액자")
 }
 
+enum class RightPanePage {
+    CALENDAR,
+    GOOGLE_TASKS,
+    COMBINED_SUMMARY,
+    MUSIC,
+    PHOTO_FRAME
+}
+
 enum class FocusTimerStatus {
     IDLE,
     RUNNING,
@@ -94,6 +102,7 @@ data class StandBySettings(
     val autoCloseOnUnplug: Boolean = true,
     val burnInProtection: Boolean = true,
     val selectedCalendarIds: Set<Long>? = null,
+    val showCalendar: Boolean = true,
     val showGoogleTasks: Boolean = true,
     val showMusicWidget: Boolean = true,
     val showFocusTimer: Boolean = true,
@@ -111,4 +120,13 @@ data class StandBySettings(
 
     val activeSecondaryColor: Color
         get() = customHue?.let { Color.hsv(it, 0.45f, 0.90f) } ?: colorPreset.secondaryColor
+
+    val activeRightPanePages: List<RightPanePage>
+        get() = buildList {
+            if (showCalendar) add(RightPanePage.CALENDAR)
+            if (showGoogleTasks) add(RightPanePage.GOOGLE_TASKS)
+            if (showCalendar && showGoogleTasks) add(RightPanePage.COMBINED_SUMMARY)
+            if (showMusicWidget) add(RightPanePage.MUSIC)
+            add(RightPanePage.PHOTO_FRAME)
+        }
 }
