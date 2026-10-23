@@ -20,7 +20,7 @@ android {
         applicationId = "com.galaxystandby.app"
         minSdk = 28
         targetSdk = 36
-        versionCode = 2
+        versionCode = 1010001
         versionName = "1.1.0"
 
         vectorDrawables {
@@ -41,6 +41,18 @@ android {
                 }
             }
         }
+        create("release") {
+            if (keystorePropertiesFile.exists()) {
+                val releaseStoreFileName = keystoreProperties.getProperty("releaseStoreFile", keystoreProperties.getProperty("storeFile", "personal-standby.jks"))
+                val targetKeystore = file(releaseStoreFileName)
+                if (targetKeystore.exists()) {
+                    storeFile = targetKeystore
+                    storePassword = keystoreProperties.getProperty("releaseStorePassword", keystoreProperties.getProperty("storePassword", "android"))
+                    keyAlias = keystoreProperties.getProperty("releaseKeyAlias", keystoreProperties.getProperty("keyAlias", "standbykey"))
+                    keyPassword = keystoreProperties.getProperty("releaseKeyPassword", keystoreProperties.getProperty("keyPassword", "android"))
+                }
+            }
+        }
     }
 
     buildTypes {
@@ -49,7 +61,7 @@ android {
         }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
