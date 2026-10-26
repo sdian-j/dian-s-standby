@@ -14,6 +14,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -363,7 +364,24 @@ fun StandByRootScreen(
     var pendingGoogleSignInAfterCalendarPermission by remember { mutableStateOf(false) }
     var pendingOpenCalendarPickerAfterPermission by remember { mutableStateOf(false) }
 
-    // 데이터 동기화 함수 (선택 기능 OFF 상태일 때는 불필요한 조회·네트워크 호출 완전 차단)
+    // Google 계정 연결 해제 함수 (P1-1: signOut 실행 및 메모리 상태 초기화, 재연결 허용)
+    fun disconnectGoogleAccount() {
+        googleSignInClient.signOut().addOnCompleteListener { task ->
+            if (task.isSuccessful) {
+                googleAccount = null
+                googleTasks = emptyList()
+                tasksError = null
+                pendingConsentIntent = null
+                Toast.makeText(context, "Google 계정 연결이 해제되었습니다.", Toast.LENGTH_SHORT).show()
+            } else {
+                android.util.Log.w("StandByTasks", "Google sign-out failed", task.exception)
+                tasksError = "Google 계정 연결 해제에 실패했습니다. 다시 시도해 주세요."
+                Toast.makeText(context, "Google 계정 연결 해제에 실패했습니다.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // 데이터 동기화 함수 (선택 기능 OFF 상태일 때는 불필요한 조회·네트워크 호출 완전 차단 및 잔존 메모리 초기화)
     fun refreshAllData(
         activeShowCalendar: Boolean = settings.showCalendar,
         activeShowTasks: Boolean = settings.showGoogleTasks
@@ -371,6 +389,9 @@ fun StandByRootScreen(
         scope.launch {
             if (!activeShowCalendar && !activeShowTasks) {
                 calendarEvents = emptyList()
+                googleTasks = emptyList()
+                tasksError = null
+                pendingConsentIntent = null
                 isSyncing = false
                 return@launch
             }
@@ -381,23 +402,36 @@ fun StandByRootScreen(
                 calendarEvents = emptyList()
             }
             if (activeShowTasks) {
-                googleAccount?.let { account ->
-                    val result = repository.fetchGoogleTasks(account)
-                    result.onSuccess { fetched ->
-                        // 미완료 할 일만 화면에 유지
-                        googleTasks = fetched.filter { !it.isCompleted }
-                        tasksError = null
-                        pendingConsentIntent = null
-                    }.onFailure { err ->
-                        android.util.Log.w("StandByTasks", "Google Tasks fetch error", err)
-                        if (err is UserRecoverableAuthException && err.intent != null) {
-                            pendingConsentIntent = err.intent
-                            tasksError = "Google Tasks 접근 권한 승인이 필요합니다. 여기를 터치해 권한을 허용해 주세요."
-                        } else {
-                            tasksError = "할 일 목록을 불러오지 못했습니다. 네트워크 상태를 확인하거나 잠시 후 다시 시도해 주세요."
+                val targetAccount = googleAccount
+                if (targetAccount != null) {
+                    val result = repository.fetchGoogleTasks(targetAccount)
+                    // 레이스 컨디션 방지: 응답 완료 시점에 동일한 계정으로 로그인되어 있고 Tasks가 활성화되어 있는지 검증
+                    if (googleAccount == targetAccount && settings.showGoogleTasks) {
+                        result.onSuccess { fetched ->
+                            // 미완료 할 일만 화면에 유지
+                            googleTasks = fetched.filter { !it.isCompleted }
+                            tasksError = null
+                            pendingConsentIntent = null
+                        }.onFailure { err ->
+                            android.util.Log.w("StandByTasks", "Google Tasks fetch error", err)
+                            if (err is UserRecoverableAuthException && err.intent != null) {
+                                pendingConsentIntent = err.intent
+                                tasksError = "Google Tasks 접근 권한 승인이 필요합니다. 여기를 터치해 권한을 허용해 주세요."
+                            } else {
+                                tasksError = "할 일 목록을 불러오지 못했습니다. 네트워크 상태를 확인하거나 잠시 후 다시 시도해 주세요."
+                            }
                         }
                     }
+                } else {
+                    googleTasks = emptyList()
+                    tasksError = null
+                    pendingConsentIntent = null
                 }
+            } else {
+                // Tasks 패널 OFF 상태: 메모리 할 일 및 오류 상태 초기화 (Google 계정 로그인은 유지)
+                googleTasks = emptyList()
+                tasksError = null
+                pendingConsentIntent = null
             }
             isSyncing = false
         }
@@ -497,19 +531,29 @@ fun StandByRootScreen(
         }
     }
 
-    // Google Tasks 표시가 활성화된 경우에만 기존 로그인 세션 확인 및 silentSignIn 수행
+    // Google Tasks 패널 활성화/비활성화 시 처리 (패널 OFF 시 메모리 정리 및 로그인 상태 보존, 패널 ON 시 재조회)
     LaunchedEffect(settings.showGoogleTasks) {
-        if (settings.showGoogleTasks && googleAccount == null) {
-            val cachedAccount = GoogleSignIn.getLastSignedInAccount(context)?.account
-            if (cachedAccount != null) {
-                googleAccount = cachedAccount
-            } else {
-                googleSignInClient.silentSignIn().addOnSuccessListener { account ->
-                    if (account.account != null) {
-                        googleAccount = account.account
+        if (settings.showGoogleTasks) {
+            if (googleAccount == null) {
+                val cachedAccount = GoogleSignIn.getLastSignedInAccount(context)?.account
+                if (cachedAccount != null) {
+                    googleAccount = cachedAccount
+                } else {
+                    googleSignInClient.silentSignIn().addOnSuccessListener { account ->
+                        if (account.account != null) {
+                            googleAccount = account.account
+                        }
                     }
                 }
+            } else {
+                // 이미 계정이 연결되어 있는 상태에서 패널을 다시 켠 경우 최신 데이터 즉시 재조회
+                refreshAllData(activeShowTasks = true)
             }
+        } else {
+            // 패널 OFF: 화면 위젯 숨김에 맞춰 메모리 할 일 목록 및 오류 상태 초기화 (Google 계정 로그인은 유지)
+            googleTasks = emptyList()
+            tasksError = null
+            pendingConsentIntent = null
         }
     }
 
@@ -869,6 +913,8 @@ fun StandByRootScreen(
             CustomizationDialog(
                 settings = settings,
                 isPortrait = isPortrait,
+                googleAccount = googleAccount,
+                onDisconnectGoogleAccount = { disconnectGoogleAccount() },
                 onUpdateSettings = onUpdateSettings,
                 onOpenCalendarPicker = {
                     showSettingsModal = false
@@ -1887,6 +1933,8 @@ fun VerticalPageIndicator(
 fun CustomizationDialog(
     settings: StandBySettings,
     isPortrait: Boolean,
+    googleAccount: Account? = null,
+    onDisconnectGoogleAccount: () -> Unit = {},
     onUpdateSettings: (StandBySettings) -> Unit,
     onOpenCalendarPicker: () -> Unit,
     onOpenInitialSetup: () -> Unit,
@@ -2093,6 +2141,45 @@ fun CustomizationDialog(
                                     checkedTrackColor = settings.activePrimaryColor.copy(alpha = 0.5f)
                                 )
                             )
+                        }
+
+                        // Google 계정 연결 해제 (P1-1: 계정이 연결된 경우에만 노출)
+                        if (googleAccount != null) {
+                            Surface(
+                                color = Color.White.copy(alpha = 0.06f),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onDisconnectGoogleAccount() }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Google 계정 연결 해제",
+                                            color = Color(0xFFFF8A80),
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        Text(
+                                            text = "연결된 계정: ${googleAccount.name}",
+                                            color = Color.White.copy(alpha = 0.55f),
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        text = "연결 해제",
+                                        color = Color(0xFFFF8A80),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
                         }
 
                         Surface(
