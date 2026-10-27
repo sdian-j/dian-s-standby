@@ -44,27 +44,23 @@ fun FocusTimerWidget(
     settings: StandBySettings,
     isPortrait: Boolean,
     onOpenSettings: () -> Unit,
+    onUpdateSettings: (StandBySettings) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val focusState by FocusManager.state.collectAsState()
+    val dndSelected by FocusManager.dndSelected.collectAsState()
 
     // DND 및 정확한 알람 권한 상태 동기화
     var hasDndPermission by remember { mutableStateOf(FocusManager.isNotificationPolicyAccessGranted(context)) }
     var hasExactAlarmPermission by remember { mutableStateOf(FocusManager.canScheduleExactAlarms(context)) }
 
-    // 옵션 상태 (설정 저장값 기반, 단 권한 미보유 시 안전을 위해 DND 초기값은 OFF로 제한)
-    var isDndEnabled by remember(settings.focusEnableDnd) {
-        mutableStateOf(
-            settings.focusEnableDnd &&
-                FocusManager.isNotificationPolicyAccessGranted(context) &&
-                FocusManager.canScheduleExactAlarms(context)
-        )
-    }
-    var alertSound by remember(settings.focusAlertSound) { mutableStateOf(settings.focusAlertSound) }
-    var alertVibrate by remember(settings.focusAlertVibrate) { mutableStateOf(settings.focusAlertVibrate) }
+    // 옵션 상태 (DND는 현재 앱 세션 내 FocusManager.dndSelected 기반, 소리·진동은 StandBySettings 저장값 직접 연동)
+    val isDndEnabled = dndSelected && hasDndPermission && hasExactAlarmPermission
+    val alertSound = settings.focusAlertSound
+    val alertVibrate = settings.focusAlertVibrate
 
     var showCustomDialog by remember { mutableStateOf(false) }
     var showDndPermissionDialog by remember { mutableStateOf(false) }
@@ -85,7 +81,7 @@ fun FocusTimerWidget(
                 if (pendingDndEnableAfterPermission) {
                     if (focusState.status == FocusTimerStatus.IDLE) {
                         if (newDndPerm && newExactPerm) {
-                            isDndEnabled = true
+                            FocusManager.setDndSelected(true)
                             pendingDndEnableAfterPermission = false
                             launchedSettingStep = 0
                             Toast.makeText(context, "권한이 확인되어 방해 금지 옵션이 선택되었습니다.", Toast.LENGTH_SHORT).show()
@@ -95,7 +91,7 @@ fun FocusTimerWidget(
                             showDndPermissionDialog = true
                         } else {
                             // 권한 허용 없이 복귀(거부)한 경우
-                            isDndEnabled = false
+                            FocusManager.setDndSelected(false)
                             pendingDndEnableAfterPermission = false
                             launchedSettingStep = 0
                             Toast.makeText(
@@ -109,9 +105,9 @@ fun FocusTimerWidget(
                         pendingDndEnableAfterPermission = false
                         launchedSettingStep = 0
                     }
-                } else if (isDndEnabled && (!newDndPerm || !newExactPerm)) {
+                } else if (dndSelected && (!newDndPerm || !newExactPerm)) {
                     // 기존에 켜져 있었으나 권한이 철회된 경우 스위치 자동 해제
-                    isDndEnabled = false
+                    FocusManager.setDndSelected(false)
                 }
             }
         }
@@ -198,19 +194,19 @@ fun FocusTimerWidget(
                             hasDndPermission = curDnd
                             hasExactAlarmPermission = curExact
                             if (!curDnd || !curExact) {
-                                isDndEnabled = false
+                                FocusManager.setDndSelected(false)
                                 showDndPermissionDialog = true
                             } else {
-                                isDndEnabled = true
+                                FocusManager.setDndSelected(true)
                             }
                         } else {
-                            isDndEnabled = false
+                            FocusManager.setDndSelected(false)
                             pendingDndEnableAfterPermission = false
                             launchedSettingStep = 0
                         }
                     },
-                    onToggleSound = { alertSound = it },
-                    onToggleVibrate = { alertVibrate = it },
+                    onToggleSound = { onUpdateSettings(settings.copy(focusAlertSound = it)) },
+                    onToggleVibrate = { onUpdateSettings(settings.copy(focusAlertVibrate = it)) },
                     onStart = {
                         val result = FocusManager.start(
                             context = context,
@@ -304,7 +300,7 @@ fun FocusTimerWidget(
                 showDndPermissionDialog = false
                 pendingDndEnableAfterPermission = false
                 launchedSettingStep = 0
-                isDndEnabled = false
+                FocusManager.setDndSelected(false)
                 Toast.makeText(
                     context,
                     "방해 금지는 제외하고 일반 집중 타이머를 사용합니다.",

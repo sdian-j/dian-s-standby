@@ -61,15 +61,82 @@ object FocusManager {
     private var alertSoundOption: Boolean = true
     private var alertVibrateOption: Boolean = true
 
+    private val _dndSelected = MutableStateFlow(false)
+    val dndSelected: StateFlow<Boolean> = _dndSelected.asStateFlow()
+
     private val _state = MutableStateFlow(FocusState())
     val state: StateFlow<FocusState> = _state.asStateFlow()
 
     /**
-     * 앱 시작 시 호출되어 혹시 모를 이전 세션의 잔존 DND 규칙을 안전하게 강제 해제합니다.
+     * 타이머 대기(IDLE) 상태에서 사용자의 DND 선택 여부를 현재 앱 실행 세션 동안 유지합니다.
+     * (SharedPreferences에 영구 저장하지 않으며, 콜드 스타트 시 항상 false로 시작)
      */
-    fun initAndSanitize(context: Context) {
+    fun setDndSelected(enabled: Boolean) {
+        _dndSelected.value = enabled
+        if (_state.value.status == FocusTimerStatus.IDLE) {
+            dndEnabledOption = enabled
+        }
+    }
+
+    /**
+     * 앱 시작 시 호출되어 혹시 모를 이전 세션의 잔존 DND 규칙을 안전하게 강제 해제합니다.
+     * 단, 동일 프로세스 내에서 이미 실행 중(RUNNING)이거나 일시정지(PAUSED)된 유효한 타이머가 있거나,
+     * 구성 변경(Activity 재생성)으로 호출된 경우에는 현재 타이머/세션 상태를 보존합니다.
+     */
+    fun initAndSanitize(context: Context, isRecreation: Boolean = false) {
+        val appContext = context.applicationContext
+        val currentStatus = _state.value.status
+
+        if (currentStatus == FocusTimerStatus.RUNNING || currentStatus == FocusTimerStatus.PAUSED) {
+            android.util.Log.i("StandByFocus", "initAndSanitize: preserving active timer state ($currentStatus)")
+            onPermissionsRevalidated(appContext)
+            if (currentStatus == FocusTimerStatus.RUNNING && tickerJob?.isActive != true) {
+                startTickerLoop(appContext)
+            }
+            return
+        }
+
+        if (isRecreation) {
+            android.util.Log.i("StandByFocus", "initAndSanitize: preserving session state across Activity recreation ($currentStatus)")
+            ensureDndDeactivated(appContext)
+            return
+        }
+
+        tickerJob?.cancel()
+        cancelBackgroundAlarm(appContext)
         wasDndAuthorizedAtStart = false
-        ensureDndDeactivated(context)
+        dndEnabledOption = false
+        _dndSelected.value = false
+        ensureDndDeactivated(appContext)
+        _state.value = FocusState(
+            status = FocusTimerStatus.IDLE,
+            selectedMinutes = 30,
+            totalDurationMs = 30 * 60 * 1000L,
+            remainingMs = 30 * 60 * 1000L,
+            isDndActive = false,
+            alarmScheduleMode = AlarmScheduleMode.NONE,
+            alarmScheduleErrorMessage = null
+        )
+    }
+
+    /**
+     * Activity 종료 시 호출됩니다.
+     * - 구성 변경(isChangingConfigurations == true)에 의한 재생성 시에는 타이머·알람·DND·세션 선택 상태를 그대로 유지합니다.
+     * - 실제 Activity 종료(isChangingConfigurations == false) 시에는 코루틴·알람·DND·세션 상태를 일관되게 정리합니다.
+     */
+    fun onActivityDestroyed(context: Context, isChangingConfigurations: Boolean) {
+        if (isChangingConfigurations) {
+            android.util.Log.i("StandByFocus", "onActivityDestroyed: configuration change detected, preserving timer & DND state")
+            return
+        }
+        val appContext = context.applicationContext
+        android.util.Log.i("StandByFocus", "onActivityDestroyed: activity finishing, cleaning up timer, alarm, and DND")
+        tickerJob?.cancel()
+        wasDndAuthorizedAtStart = false
+        dndEnabledOption = false
+        _dndSelected.value = false
+        cancelBackgroundAlarm(appContext)
+        ensureDndDeactivated(appContext)
         _state.value = FocusState(
             status = FocusTimerStatus.IDLE,
             selectedMinutes = 30,
@@ -104,7 +171,17 @@ object FocusManager {
         alertSound: Boolean,
         alertVibrate: Boolean
     ): AlarmScheduleResult {
+        val appContext = context.applicationContext
+        if (_state.value.status == FocusTimerStatus.RUNNING) {
+            android.util.Log.w("StandByFocus", "FocusManager.start() ignored because timer is already RUNNING")
+            return when (_state.value.alarmScheduleMode) {
+                AlarmScheduleMode.EXACT -> AlarmScheduleResult.ExactSuccess
+                AlarmScheduleMode.INEXACT_FALLBACK -> AlarmScheduleResult.InexactFallbackSuccess
+                else -> AlarmScheduleResult.ExactSuccess
+            }
+        }
         android.util.Log.i("StandByFocus", "FocusManager.start() called with enableDnd=$enableDnd, alertSound=$alertSound, alertVibrate=$alertVibrate")
+        _dndSelected.value = enableDnd
         dndEnabledOption = enableDnd
         alertSoundOption = alertSound
         alertVibrateOption = alertVibrate
@@ -114,18 +191,18 @@ object FocusManager {
         targetEndTimeRealtime = SystemClock.elapsedRealtime() + durMs
 
         // 1. 백그라운드 알람 예약 먼저 수행하여 정밀/비정밀/실패 상태 판정
-        val scheduleResult = scheduleBackgroundAlarm(context, targetEndTimeRealtime)
+        val scheduleResult = scheduleBackgroundAlarm(appContext, targetEndTimeRealtime)
 
         // 2. DND 안전 정책: 정확한 종료 예약(ExactSuccess)이 성공한 경우에만 DND 활성화 허용!
         // 정확한 알람 권한이 없거나 비정밀 알람(InexactFallback)으로 동작하는 경우에는
         // 타이머 종료 시점 지연으로 인한 DND 장시간 잔존 위험을 막기 위해 DND 자동 활성화를 원천 차단함.
         var dndActive = false
-        if (enableDnd && scheduleResult is AlarmScheduleResult.ExactSuccess && isNotificationPolicyAccessGranted(context)) {
-            activateDndRule(context)
+        if (enableDnd && scheduleResult is AlarmScheduleResult.ExactSuccess && isNotificationPolicyAccessGranted(appContext)) {
+            activateDndRule(appContext)
             dndActive = true
         } else if (enableDnd && scheduleResult !is AlarmScheduleResult.ExactSuccess) {
             android.util.Log.w("StandByFocus", "Exact alarm not available. DND auto-activation suppressed for safety.")
-            ensureDndDeactivated(context)
+            ensureDndDeactivated(appContext)
         }
         wasDndAuthorizedAtStart = dndActive
 
@@ -144,7 +221,7 @@ object FocusManager {
             alarmScheduleErrorMessage = errorMsg
         )
 
-        startTickerLoop(context)
+        startTickerLoop(appContext)
         return scheduleResult
     }
 
@@ -154,13 +231,14 @@ object FocusManager {
      */
     fun pause(context: Context) {
         if (_state.value.status != FocusTimerStatus.RUNNING) return
+        val appContext = context.applicationContext
         tickerJob?.cancel()
-        cancelBackgroundAlarm(context)
+        cancelBackgroundAlarm(appContext)
 
         savedRemainingMs = (targetEndTimeRealtime - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
 
         if (dndEnabledOption || wasDndAuthorizedAtStart) {
-            deactivateDndRule(context)
+            deactivateDndRule(appContext)
         }
 
         _state.value = _state.value.copy(
@@ -176,17 +254,18 @@ object FocusManager {
      */
     fun resume(context: Context): AlarmScheduleResult {
         if (_state.value.status != FocusTimerStatus.PAUSED) return AlarmScheduleResult.ExactSuccess
+        val appContext = context.applicationContext
         targetEndTimeRealtime = SystemClock.elapsedRealtime() + savedRemainingMs
 
-        val scheduleResult = scheduleBackgroundAlarm(context, targetEndTimeRealtime)
+        val scheduleResult = scheduleBackgroundAlarm(appContext, targetEndTimeRealtime)
 
         var dndActive = false
-        if (wasDndAuthorizedAtStart && dndEnabledOption && scheduleResult is AlarmScheduleResult.ExactSuccess && isNotificationPolicyAccessGranted(context)) {
-            activateDndRule(context)
+        if (wasDndAuthorizedAtStart && dndEnabledOption && scheduleResult is AlarmScheduleResult.ExactSuccess && isNotificationPolicyAccessGranted(appContext)) {
+            activateDndRule(appContext)
             dndActive = true
         } else {
             wasDndAuthorizedAtStart = false
-            ensureDndDeactivated(context)
+            ensureDndDeactivated(appContext)
         }
 
         val scheduleMode = when (scheduleResult) {
@@ -204,7 +283,7 @@ object FocusManager {
             alarmScheduleErrorMessage = errorMsg
         )
 
-        startTickerLoop(context)
+        startTickerLoop(appContext)
         return scheduleResult
     }
 
@@ -214,11 +293,15 @@ object FocusManager {
      * - 권한 신규 허용 시: 이미 진행/일시정지 중인 타이머에는 DND를 임의로 활성화하지 않음
      */
     fun onPermissionsRevalidated(context: Context) {
+        val appContext = context.applicationContext
+        val hasExact = canScheduleExactAlarms(appContext)
+        val hasDnd = isNotificationPolicyAccessGranted(appContext)
+        if (!hasExact || !hasDnd) {
+            _dndSelected.value = false
+        }
+
         val currentStatus = _state.value.status
         if (currentStatus != FocusTimerStatus.RUNNING && currentStatus != FocusTimerStatus.PAUSED) return
-
-        val hasExact = canScheduleExactAlarms(context)
-        val hasDnd = isNotificationPolicyAccessGranted(context)
 
         if (!hasExact || !hasDnd) {
             if (_state.value.isDndActive || wasDndAuthorizedAtStart) {
@@ -227,11 +310,11 @@ object FocusManager {
                     "Permission revoked during active/paused timer (hasExact=$hasExact, hasDnd=$hasDnd). Deactivating DND immediately."
                 )
                 wasDndAuthorizedAtStart = false
-                ensureDndDeactivated(context)
+                ensureDndDeactivated(appContext)
             }
 
             if (currentStatus == FocusTimerStatus.RUNNING && _state.value.alarmScheduleMode == AlarmScheduleMode.EXACT && !hasExact) {
-                val fallbackResult = scheduleBackgroundAlarm(context, targetEndTimeRealtime)
+                val fallbackResult = scheduleBackgroundAlarm(appContext, targetEndTimeRealtime)
                 val newMode = when (fallbackResult) {
                     is AlarmScheduleResult.ExactSuccess -> AlarmScheduleMode.EXACT
                     is AlarmScheduleResult.InexactFallbackSuccess -> AlarmScheduleMode.INEXACT_FALLBACK
@@ -251,10 +334,11 @@ object FocusManager {
      * 집중 타이머 취소 (초기화)
      */
     fun cancel(context: Context) {
+        val appContext = context.applicationContext
         tickerJob?.cancel()
         wasDndAuthorizedAtStart = false
-        cancelBackgroundAlarm(context)
-        ensureDndDeactivated(context)
+        cancelBackgroundAlarm(appContext)
+        ensureDndDeactivated(appContext)
 
         _state.value = _state.value.copy(
             status = FocusTimerStatus.IDLE,
@@ -269,8 +353,9 @@ object FocusManager {
      * 완료 화면에서 확인 후 초기 대기 상태로 복귀
      */
     fun acknowledgeCompletion(context: Context) {
+        val appContext = context.applicationContext
         wasDndAuthorizedAtStart = false
-        ensureDndDeactivated(context)
+        ensureDndDeactivated(appContext)
         _state.value = _state.value.copy(
             status = FocusTimerStatus.IDLE,
             remainingMs = _state.value.totalDurationMs,

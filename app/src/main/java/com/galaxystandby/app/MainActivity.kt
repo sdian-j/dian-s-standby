@@ -103,7 +103,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         MusicManager.init(applicationContext)
-        FocusManager.initAndSanitize(applicationContext)
+        FocusManager.initAndSanitize(applicationContext, isRecreation = savedInstanceState != null)
         repository = GoogleWorkspaceRepository(applicationContext)
         loadSavedSettings()
 
@@ -209,7 +209,7 @@ class MainActivity : ComponentActivity() {
         val showFocusTimer = prefs.getBoolean("show_focus_timer", true)
         val focusAlertSound = prefs.getBoolean("focus_alert_sound", true)
         val focusAlertVibrate = prefs.getBoolean("focus_alert_vibrate", true)
-        val focusEnableDnd = prefs.getBoolean("focus_enable_dnd", false)
+        val focusEnableDnd = false
         val viewModeName = prefs.getString("view_mode", StandByViewMode.DUAL_SPLIT.name)
         val photoUrisRaw = prefs.getString("photo_uris", "") ?: ""
         val photoUris = if (photoUrisRaw.isNotBlank()) photoUrisRaw.split("\n").filter { it.isNotBlank() } else emptyList()
@@ -272,7 +272,7 @@ class MainActivity : ComponentActivity() {
         prefs.putBoolean("show_focus_timer", s.showFocusTimer)
         prefs.putBoolean("focus_alert_sound", s.focusAlertSound)
         prefs.putBoolean("focus_alert_vibrate", s.focusAlertVibrate)
-        prefs.putBoolean("focus_enable_dnd", s.focusEnableDnd)
+        prefs.putBoolean("focus_enable_dnd", false)
         prefs.putString("view_mode", s.viewMode.name)
         prefs.putString("photo_uris", s.photoUris.joinToString("\n"))
         prefs.putInt("photo_interval", s.photoIntervalSeconds)
@@ -284,7 +284,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         try {
-            FocusManager.ensureDndDeactivated(applicationContext)
+            FocusManager.onActivityDestroyed(applicationContext, isChangingConfigurations)
         } catch (_: Exception) {}
         try {
             unregisterReceiver(powerDisconnectReceiver)
@@ -637,6 +637,7 @@ fun StandByRootScreen(
                         settings = settings,
                         isPortrait = isPortrait,
                         onOpenSettings = { showSettingsModal = true },
+                        onUpdateSettings = onUpdateSettings,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
